@@ -575,11 +575,12 @@ def _parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Exemplos de uso:\n"
-            "  python rag_processor_local.py                         # Pasta atual\n"
-            "  python rag_processor_local.py *.vtt                   # Máscara de arquivos\n"
-            "  python rag_processor_local.py pasta*/*.vtt            # Máscara de pastas e arquivos\n"
-            "  python rag_processor_local.py ./transcricoes -r       # Pasta inteira (recursivo)\n"
-            "  python rag_processor_local.py **/*.vtt -o ./saida --export-jsonl"
+            "  rag-processor                                   # Pasta atual (motor local)\n"
+            "  rag-processor *.vtt                             # Máscara de arquivos\n"
+            "  rag-processor pasta*/*.vtt                      # Máscara de pastas e arquivos\n"
+            "  rag-processor ./transcricoes -r                 # Pasta inteira (recursivo)\n"
+            "  rag-processor **/*.vtt -o ./saida --export-jsonl\n"
+            "  rag-processor --ai ./transcricoes -r            # Aciona o motor Gemini (ou use `rag-gemini`)"
         ),
     )
     parser.add_argument(

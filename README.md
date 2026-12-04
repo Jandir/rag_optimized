@@ -43,7 +43,23 @@ Existem duas versões do processador disponíveis:
    python -m spacy download pt_core_news_sm
    ```
 
-### Execução — Versão Gemini (`rag_processor.py`)
+### Comandos Nativos no PowerShell / Terminal
+
+Os comandos globais `rag-processor` e `rag-gemini` são instalados via shims em `C:\Users\Jandir\.local\bin` (com UTF-8 garantido e autocompletar nativo por `Tab` via `rag-processor-completion.ps1`):
+
+```powershell
+# Processa arquivos da pasta atual (motor local heurístico)
+rag-processor
+
+# Pasta recursiva + diretório de saída + JSONL
+rag-processor ./transcricoes -r -o ./processados --export-jsonl
+
+# Usa o motor Gemini diretamente via flag --ai (ou usando `rag-gemini`)
+rag-processor --ai ./transcricoes -r --model gemini-3.5-flash-lite --export-jsonl
+rag-gemini *.vtt --force --thinking-level high
+```
+
+### Execução Direta — Versão Gemini (`rag_processor.py`)
 
 Configure `GEMINI_API_KEY` (e opcionalmente `GEMINI_MODEL`) no `.env`:
 
@@ -58,7 +74,7 @@ python rag_processor.py ./transcricoes -r -o ./saida --model gemini-3.5-flash-li
 python rag_processor.py *.vtt --force --thinking-level high
 ```
 
-### Execução — Versão Local (`rag_processor_local.py`)
+### Execução Direta — Versão Local (`rag_processor_local.py`)
 
 ```bash
 # Processa todos os arquivos (.txt, .srt, .vtt) da pasta atual
