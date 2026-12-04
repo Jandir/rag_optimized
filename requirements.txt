@@ -1,2 +1,8 @@
-google-genai
+google-genai>=3.5.0
 python-dotenv
+pydantic>=2.0
+tenacity
+spacy
+nltk
+yake
+numpy

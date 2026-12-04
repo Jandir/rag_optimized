@@ -6,13 +6,16 @@ from rag_processor import (
     extract_metadata_from_filename,
     enforce_terminology,
     _parse_srt_blocks,
-    _deduplicate_srt_lines
+    _handle_simple_repetition,
+    _handle_partial_overlap,
+    _deduplicate_srt_lines,
 )
 from text_cleaner import (
     clean_fillers,
     format_biblical_references,
     apply_theological_cleaning,
-    sanitize_transcript_text
+    sanitize_transcript_text,
+    extract_biblical_references,
 )
 
 class TestRagProcessor(unittest.TestCase):
@@ -56,7 +59,6 @@ How are you
         blocks = _parse_srt_blocks(srt)
         self.assertEqual(blocks, ["Bold text"])
 
-<<<<<<< HEAD
     def test_handle_simple_repetition(self):
         prev = "O reino de Deus"
         curr = "O reino de Deus está próximo"
@@ -69,13 +71,21 @@ How are you
         result = _handle_partial_overlap(prev, curr)
         self.assertEqual(result, ["Linha 3"])
 
+    def test_deduplicate_partial_overlap(self):
+        blocks = ["Linha 1\nLinha 2", "Linha 2\nLinha 3"]
+        result = _deduplicate_srt_lines(blocks)
+        self.assertEqual(result, ["Linha 1\nLinha 2", "Linha 3"])
+
     def test_clean_fillers(self):
-        raw_text = "Né? Tipo assim, nós temos que agir, entende? Olha só, amém? amém? Isso é importante."
+        raw_text = "Né? Tipo assim, nós temos que agir pra vencer, entende? Olha só, amém? amém? Isso é importante para a gente."
         cleaned = clean_fillers(raw_text)
         self.assertNotIn("Tipo assim", cleaned)
         self.assertNotIn("Olha só", cleaned)
         self.assertNotIn("amém? amém?", cleaned)
-        self.assertIn("não é mesmo?", cleaned)
+        self.assertNotIn("não é mesmo", cleaned)
+        self.assertNotIn("Né?", cleaned)
+        self.assertIn("pra vencer", cleaned)
+        self.assertIn("para a gente", cleaned)
 
     def test_format_biblical_references_spoken(self):
         raw_text = "Conforme vemos em Mateus capítulo 6 versículo 33 e também Gênesis 1 26."
@@ -92,12 +102,16 @@ How are you
         self.assertIn("Débora Guillen", cleaned)
 
     def test_sanitize_transcript_text_full_pipeline(self):
-        raw_transcript = "Tipo assim, como diz Mateus capítulo 6 versículo 33, piter uagner ensinou, né?"
-        sanitized = sanitize_transcript_text(raw_transcript)
+        raw_transcript = "Tipo assim, como diz Mateus capítulo 6 versículo 33, piter uagner ensinou sobre a Ecclesia, né?"
+        rules = [{"original": "Ecclesia", "replacement": "Ekklezia", "is_regex": False}]
+        sanitized = sanitize_transcript_text(raw_transcript, custom_rules=rules)
         self.assertNotIn("Tipo assim", sanitized)
         self.assertIn("Mateus 6:33", sanitized)
         self.assertIn("Peter Wagner", sanitized)
-        self.assertIn("não é mesmo?", sanitized)
+        self.assertIn("Ekklezia", sanitized)
+        self.assertNotIn("Ecclesia", sanitized)
+        self.assertNotIn("não é mesmo", sanitized)
+        self.assertEqual(extract_biblical_references(sanitized), ["Mateus 6:33"])
 
     def test_clean_vtt_content_and_metadata(self):
         vtt_content = (
@@ -114,9 +128,3 @@ How are you
 
 if __name__ == '__main__':
     unittest.main()
-=======
-def test_deduplicate_partial_overlap():
-    blocks = ["Linha 1\nLinha 2", "Linha 2\nLinha 3"]
-    result = _deduplicate_srt_lines(blocks)
-    assert result == ["Linha 1\nLinha 2", "Linha 3"]
->>>>>>> 3c9bd6779a17c32345d53649665b929415f321d5

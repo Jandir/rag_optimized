@@ -3,61 +3,85 @@
 RAG Processor Local - NLP Heuristic Video Transcript Transformer
 ================================================================
 Automates the adaptation of video transcripts for RAG using local NLP heuristics.
-Uses spaCy for NER/sentencizer, YAKE for keyword extraction, and TextTiling for segmentation.
-Maintains terminology rules (Sete Montes, Ekklezia, etc.) without external paid APIs.
+Uses spaCy for NER/sentencizer, YAKE for keyword extraction, TF-IDF semantic chunking
+(with PT-BR TextTiling fallback), and produces structured Markdown (.md) + optional JSONL.
 """
 
 from __future__ import annotations
 
 import argparse
-import html
 import logging
+import math
 import re
 import sys
 import time
+from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from dotenv import load_dotenv
 import nltk
-from nltk.tokenize.texttiling import TextTilingTokenizer
+import numpy as np
 import spacy
 import yake
+from dotenv import load_dotenv
+from nltk.tokenize.texttiling import TextTilingTokenizer
+
 from file_resolver import EXCLUDED_FILES, SUPPORTED_EXTENSIONS, resolve_input_files
-from text_cleaner import sanitize_transcript_text
+from rag_schema import RagDocument, RagSection, export_jsonl, render_markdown
+from rules_engine import (
+    MONTHS_PT,
+    Rule,
+    VideoMetadata,
+    _extract_event_date,
+    _extract_video_id,
+    _parse_rule_line,
+    enforce_terminology,
+    extract_metadata_from_filename,
+    load_rules,
+)
+from subtitle_parser import (
+    TimedSegment,
+    _deduplicate_srt_lines,
+    _handle_partial_overlap,
+    _handle_simple_repetition,
+    _parse_srt_blocks,
+    _parse_vtt_blocks,
+    clean_srt_content,
+    clean_vtt_content,
+    format_timestamp,
+    read_transcript_file,
+)
+from text_cleaner import extract_biblical_references, sanitize_transcript_text
 
 # --- Constants & Configuration ---
 
-MONTHS_PT: dict[str, str] = {
-    "Jan": "Janeiro", "Fev": "Fevereiro", "Mar": "Março", "Abr": "Abril",
-    "Mai": "Maio", "Jun": "Junho", "Jul": "Julho", "Ago": "Agosto",
-    "Set": "Setembro", "Out": "Outubro", "Nov": "Novembro", "Dez": "Dezembro",
-    "1": "Janeiro", "2": "Fevereiro", "3": "Março", "4": "Abril",
-    "5": "Maio", "6": "Junho", "7": "Julho", "8": "Agosto",
-    "9": "Setembro", "10": "Outubro", "11": "Novembro", "12": "Dezembro",
-}
+TARGET_MIN_SECTION_WORDS: int = 350
+TARGET_MAX_SECTION_WORDS: int = 600
+UNPUNCTUATED_WORDS_PER_SENTENCE: int = 25
 
-HTML_TAG_PATTERN: re.Pattern[str] = re.compile(r"<[^>]*>")
-VTT_HEADER_BLOCK_PATTERN: re.Pattern[str] = re.compile(
-    r"^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)",
-    re.IGNORECASE,
-)
-FILENAME_CLEAN_SUFFIX_PATTERN: re.Pattern[str] = re.compile(
-    r"(?:\s+Transcrição)?(?:\.[a-z]{2}(?:-[A-Za-z]{2,4})?)?\.(?:txt|srt|vtt)$",
-    re.IGNORECASE,
-)
-MONTH_YEAR_PATTERN: re.Pattern[str] = re.compile(
-    r"(Jan|Fev|Mar|Abr|Mai|Jun|Jul|Ago|Set|Out|Nov|Dez)\s+(\d{4})",
-    re.IGNORECASE,
-)
-YOUTUBE_ID_PATTERN: re.Pattern[str] = re.compile(r"(?:\[|[-_])([a-zA-Z0-9_-]{11})(?:\])?$")
-FILLER_WORDS_PATTERN: re.Pattern[str] = re.compile(
-    r"\b(?:ne|então|tipo|sabe|pra|tá|gente)\b",
-    re.IGNORECASE,
-)
+BUILTIN_PT_STOPWORDS: frozenset[str] = frozenset({
+    "a", "à", "ao", "aos", "aquela", "aquelas", "aquele", "aqueles", "aquilo", "as", "às",
+    "até", "com", "como", "da", "das", "de", "dela", "delas", "dele", "deles", "depois",
+    "do", "dos", "e", "ela", "elas", "ele", "eles", "em", "entre", "era", "eram", "essa",
+    "essas", "esse", "esses", "esta", "está", "estamos", "estão", "estas", "estava",
+    "este", "estes", "estou", "eu", "foi", "fomos", "foram", "há", "isso", "isto", "já",
+    "lhe", "lhes", "mais", "mas", "me", "mesmo", "meu", "meus", "minha", "minhas", "muito",
+    "na", "não", "nas", "nem", "no", "nos", "nós", "nossa", "nossas", "nosso", "nossos",
+    "num", "numa", "o", "os", "ou", "para", "pela", "pelas", "pelo", "pelos", "por", "pra",
+    "qual", "quando", "que", "quem", "se", "seja", "sem", "ser", "seu", "seus", "só",
+    "somos", "sou", "sua", "suas", "também", "te", "tem", "têm", "temos", "tenho", "teu",
+    "teus", "tu", "tua", "tuas", "um", "uma", "umas", "uns", "você", "vocês", "vos",
+})
+
+STOP_ENTITIES: frozenset[str] = frozenset({
+    "olá", "oi", "bom dia", "boa tarde", "boa noite", "bem-vindos", "bem-vindo",
+    "bem vindos", "bem vindo", "gente", "pessoal", "todos", "amém", "hoje",
+    "então", "aqui", "agora", "olha", "né", "tá", "ok", "certo", "vamos",
+})
+
+_PUNCT_COUNT_RE: re.Pattern[str] = re.compile(r"[.!?]")
+_WORD_TOKEN_RE: re.Pattern[str] = re.compile(r"[a-zA-ZÀ-ÿ0-9_-]{2,}")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -70,382 +94,391 @@ SCRIPT_DIR: Path = Path(__file__).resolve().parent
 load_dotenv(SCRIPT_DIR / ".env")
 
 
-# --- Data Structures ---
-
-@dataclass(slots=True)
-class Rule:
-    """Terminology replacement rule."""
-
-    original: str
-    replacement: str
-    is_regex: bool = False
-    compiled_pattern: Optional[re.Pattern[str]] = None
-
-    def __getitem__(self, key: str) -> Any:
-        """Allow dictionary-like subscripting for backward compatibility."""
-        if hasattr(self, key):
-            return getattr(self, key)
-        raise KeyError(key)
-
-    def __contains__(self, key: str) -> bool:
-        """Check if attribute exists and is not None."""
-        return hasattr(self, key) and getattr(self, key) is not None
-
-
-@dataclass(slots=True)
-class VideoMetadata:
-    """Metadata extracted from video transcript filenames."""
-
-    title: str
-    event_date: str = "N/A"
-    video_id: str = "N/A"
-
-    def __getitem__(self, key: str) -> str:
-        """Allow dictionary-like subscripting for backward compatibility."""
-        if hasattr(self, key):
-            return getattr(self, key)
-        raise KeyError(key)
-
-    def to_dict(self) -> dict[str, str]:
-        """Convert metadata instance to a dictionary."""
-        return {
-            "title": self.title,
-            "event_date": self.event_date,
-            "video_id": self.video_id,
-        }
-
-
-# --- SRT Parsing & Text Normalization ---
-
-def _parse_srt_blocks(content: str) -> list[str]:
-    """Extracts clean text blocks from SRT subtitle content, removing HTML tags."""
-    blocks: list[str] = []
-    for block in content.split("\n\n"):
-        arrow_idx = block.find("-->")
-        if arrow_idx != -1:
-            eol_idx = block.find("\n", arrow_idx)
-            if eol_idx != -1:
-                text_block = block[eol_idx + 1:].strip()
-                text_block = HTML_TAG_PATTERN.sub("", text_block)
-                if text_block:
-                    blocks.append(text_block)
-    return blocks
-
-
-def _handle_simple_repetition(prev_text: str, curr_text: str) -> str | None:
-    """Returns the new part of the text if it is a simple repetition; otherwise None."""
-    if curr_text.startswith(prev_text):
-        return curr_text[len(prev_text):].strip()
-    return None
-
-
-def _handle_partial_overlap(prev_text: str, curr_text: str) -> list[str]:
-    """Identifies partial line-by-line overlaps and returns unique lines."""
-    prev_lines = [line.strip() for line in prev_text.split("\n") if line.strip()]
-    curr_lines = [line.strip() for line in curr_text.split("\n") if line.strip()]
-    start_idx = 0
-
-    if prev_lines and curr_lines:
-        if curr_lines[0] == prev_lines[-1]:
-            start_idx = 1
-        elif len(prev_lines) < len(curr_lines) and curr_lines[:len(prev_lines)] == prev_lines:
-            start_idx = len(prev_lines)
-
-    return curr_lines[start_idx:]
-
-
-def _deduplicate_srt_lines(blocks: list[str]) -> list[str]:
-    """Removes duplicate lines and repetitions in rollup-style subtitles."""
-    if not blocks:
-        return []
-
-    cleaned_lines: list[str] = [blocks[0]]
-    for i in range(1, len(blocks)):
-        prev_text = blocks[i - 1]
-        curr_text = blocks[i]
-
-        new_part = _handle_simple_repetition(prev_text, curr_text)
-        if new_part is not None:
-            if new_part:
-                cleaned_lines.append(new_part)
-            continue
-
-        unique_lines = _handle_partial_overlap(prev_text, curr_text)
-        cleaned_lines.extend(unique_lines)
-
-    return cleaned_lines
-
-
-def clean_srt_content(content: str) -> str:
-    """Cleans SRT content by removing timestamps and deduplicating rollup text."""
-    normalized_content = content.replace("\r\n", "\n")
-    blocks = _parse_srt_blocks(normalized_content)
-    cleaned_lines = _deduplicate_srt_lines(blocks)
-    return " ".join(cleaned_lines)
-
-
-def _parse_vtt_blocks(content: str) -> list[str]:
-    """Extracts clean text blocks from WebVTT (.vtt) content."""
-    blocks: list[str] = []
-    for block in re.split(r"\n{2,}", content):
-        lines = [line for line in block.split("\n") if line.strip()]
-        if not lines:
-            continue
-        if VTT_HEADER_BLOCK_PATTERN.match(lines[0].strip()):
-            continue
-
-        arrow_idx = block.find("-->")
-        if arrow_idx == -1:
-            continue
-        eol_idx = block.find("\n", arrow_idx)
-        if eol_idx == -1:
-            continue
-
-        raw_text = block[eol_idx + 1:].strip()
-        raw_text = HTML_TAG_PATTERN.sub("", raw_text)
-        raw_text = html.unescape(raw_text).replace("\xa0", " ")
-        cleaned_block_lines = [
-            re.sub(r"[ \t]+", " ", line).strip()
-            for line in raw_text.split("\n")
-            if line.strip()
-        ]
-        if cleaned_block_lines:
-            blocks.append("\n".join(cleaned_block_lines))
-    return blocks
-
-
-def clean_vtt_content(content: str) -> str:
-    """Cleans WebVTT (.vtt) content by removing headers, timestamps, tags, and rollup duplicates."""
-    normalized_content = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    blocks = _parse_vtt_blocks(normalized_content)
-    cleaned_lines = _deduplicate_srt_lines(blocks)
-    return re.sub(r"\s+", " ", " ".join(cleaned_lines)).strip()
-
-
-# --- Terminology & Rules ---
-
-def _parse_rule_line(line: str) -> Rule | None:
-    """Parses a single line from the rules file into a Rule instance."""
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        return None
-
-    is_regex = stripped.startswith("REGEX:")
-    if is_regex:
-        stripped = stripped[6:].strip()
-
-    if "->" not in stripped:
-        return None
-
-    parts = stripped.split("->", 1)
-    original = parts[0].strip()
-    replacement = parts[1].strip()
-
-    compiled_pattern: Optional[re.Pattern[str]] = None
-    if is_regex:
-        try:
-            compiled_pattern = re.compile(original)
-        except re.error as e:
-            logger.error(f"Failed to compile regex rule '{original}': {e}")
-            return None
-
-    return Rule(
-        original=original,
-        replacement=replacement,
-        is_regex=is_regex,
-        compiled_pattern=compiled_pattern,
-    )
-
-
-def load_rules(rules_path: str | Path = "rules.txt") -> list[Rule]:
-    """Loads terminology replacement rules from a configuration file."""
-    path = Path(rules_path)
-    if not path.is_absolute():
-        path = SCRIPT_DIR / path
-
-    if not path.exists():
-        logger.warning(f"Rules file not found: {path}")
-        return []
-
-    rules: list[Rule] = []
+def _load_pt_stopwords() -> set[str]:
+    """Load Portuguese stopwords from NLTK if available, merged with built-in defaults."""
+    stopwords_set = set(BUILTIN_PT_STOPWORDS)
     try:
-        with path.open("r", encoding="utf-8") as file:
-            for line in file:
-                rule = _parse_rule_line(line)
-                if rule is not None:
-                    rules.append(rule)
-        return rules
-    except OSError as e:
-        logger.error(f"Error loading rules from {path}: {e}")
-        return []
-
-
-def enforce_terminology(text: str, rules: Sequence[Rule | dict[str, Any]]) -> str:
-    """Applies terminology replacements to the input text based on defined rules."""
-    result = text
-    for rule in rules:
-        is_regex = rule.is_regex if isinstance(rule, Rule) else rule.get("is_regex", False)
-        if is_regex:
-            pattern = rule.compiled_pattern if isinstance(rule, Rule) else rule.get("compiled_pattern")
-            if pattern is not None:
-                try:
-                    replacement = rule.replacement if isinstance(rule, Rule) else rule["replacement"]
-                    result = pattern.sub(replacement, result)
-                except re.error as e:
-                    orig = rule.original if isinstance(rule, Rule) else rule.get("original", "")
-                    logger.error(f"Error applying regex rule '{orig}': {e}")
-        else:
-            orig = rule.original if isinstance(rule, Rule) else rule["original"]
-            replacement = rule.replacement if isinstance(rule, Rule) else rule["replacement"]
-            result = result.replace(orig, replacement)
-    return result
-
-
-# --- Metadata Extraction ---
-
-def _extract_event_date(clean_name: str) -> str:
-    """Extracts and formats event date from a cleaned filename."""
-    match = MONTH_YEAR_PATTERN.search(clean_name)
-    if not match:
-        return "N/A"
-
-    month_abbr = match.group(1).capitalize()[:3]
-    year = match.group(2)
-    full_month = MONTHS_PT.get(month_abbr, month_abbr)
-    return f"{full_month} de {year}"
-
-
-def _extract_video_id(clean_name: str) -> str:
-    """Extracts 11-character YouTube video ID from a cleaned filename."""
-    match = YOUTUBE_ID_PATTERN.search(clean_name)
-    return match.group(1) if match else "N/A"
-
-
-def extract_metadata_from_filename(filename: str) -> VideoMetadata:
-    """Extracts title, event date, and video ID from a filename."""
-    clean_name = FILENAME_CLEAN_SUFFIX_PATTERN.sub("", filename).strip()
-    event_date = _extract_event_date(clean_name)
-    video_id = _extract_video_id(clean_name)
-    title = clean_name
-
-    if "MasterMind" in clean_name and event_date != "N/A":
-        title = f"MasterMind {event_date.replace(' de ', ' ')}"
-
-    return VideoMetadata(title=title, event_date=event_date, video_id=video_id)
+        stopwords_set.update(w.lower() for w in nltk.corpus.stopwords.words("portuguese"))
+    except LookupError:
+        pass
+    return stopwords_set
 
 
 # --- Heuristic Engine ---
+
 
 class HeuristicProcessor:
     """Local NLP heuristic processor for generating structured RAG documents."""
 
     def __init__(self, model_name: str = "pt_core_news_sm") -> None:
-        """Initializes spaCy model, YAKE keyword extractors, and TextTiling tokenizer."""
+        """Initializes spaCy model, YAKE extractors, PT-BR stopwords, and TextTiling fallback."""
         logger.info(f"Loading spaCy model: {model_name}...")
         self.nlp = spacy.load(
             model_name,
             disable=["tagger", "morphologizer", "lemmatizer", "attribute_ruler", "parser"],
         )
         self.nlp.add_pipe("sentencizer")
-        self.kw_extractor = yake.KeywordExtractor(lan="pt", n=3, dedupLim=0.9, top=10)
-        self.sec_kw_extractor = yake.KeywordExtractor(lan="pt", n=2, top=3)
-        self.tt_tokenizer = TextTilingTokenizer()
+        self.pt_stopwords: set[str] = _load_pt_stopwords()
+        self.kw_extractor = yake.KeywordExtractor(
+            lan="pt", n=3, dedupLim=0.9, top=12, stopwords=self.pt_stopwords
+        )
+        self.sec_kw_extractor = yake.KeywordExtractor(
+            lan="pt", n=2, dedupLim=0.85, top=6, stopwords=self.pt_stopwords
+        )
+        self.tt_tokenizer = TextTilingTokenizer(stopwords=list(self.pt_stopwords))
 
-    def clean_filler_words(self, text: str) -> str:
-        """Removes common Portuguese spoken filler words via regex."""
-        cleaned = FILLER_WORDS_PATTERN.sub("", text)
-        return re.sub(r" {2,}", " ", cleaned).strip()
+    def _is_meaningful_phrase(self, phrase: str) -> bool:
+        """Return True if phrase is not solely greetings/stopwords and has useful length."""
+        cleaned = phrase.strip(" .,;:!?\"'()[]{}")
+        if len(cleaned) < 2:
+            return False
+        lower = cleaned.lower()
+        if lower in STOP_ENTITIES or lower in self.pt_stopwords:
+            return False
+        words = [w.lower() for w in _WORD_TOKEN_RE.findall(lower)]
+        return any(w not in self.pt_stopwords and w not in STOP_ENTITIES for w in words)
 
-    def _extract_keywords(self, text: str) -> list[str]:
-        """Extracts top keywords using YAKE."""
-        return [kw[0] for kw in self.kw_extractor.extract_keywords(text)]
+    def _extract_keywords(self, text: str, limit: int = 8) -> list[str]:
+        """Extract top non-noise keywords using YAKE."""
+        raw = [kw[0] for kw in self.kw_extractor.extract_keywords(text)]
+        filtered: list[str] = []
+        seen: set[str] = set()
+        for kw in raw:
+            if not self._is_meaningful_phrase(kw):
+                continue
+            key = kw.lower()
+            if key not in seen:
+                seen.add(key)
+                filtered.append(kw)
+            if len(filtered) >= limit:
+                break
+        return filtered
 
     def _extract_entities(self, doc: spacy.tokens.Doc) -> list[str]:
-        """Extracts top unique entities (ORG, PER, LOC) preserving appearance order."""
-        entities = [
-            ent.text for ent in doc.ents if ent.label_ in {"ORG", "PER", "LOC"}
-        ]
-        return list(dict.fromkeys(entities))[:5]
+        """Extract unique meaningful entities (ORG, PER, LOC) preserving order."""
+        unique_entities: list[str] = []
+        seen: set[str] = set()
 
-    def _segment_content(self, doc: spacy.tokens.Doc) -> list[str]:
-        """Segments text into sections using TextTiling with paragraph fallback."""
-        sentences = [sent.text.strip() for sent in doc.sents if sent.text.strip()]
+        for ent in doc.ents:
+            if ent.label_ not in {"ORG", "PER", "LOC"}:
+                continue
+            candidate = ent.text.strip(" .,;:!?\"'()[]{}")
+            if not self._is_meaningful_phrase(candidate):
+                continue
+            key = candidate.lower()
+            if key not in seen:
+                seen.add(key)
+                unique_entities.append(candidate)
+            if len(unique_entities) >= 5:
+                break
+
+        return unique_entities
+
+    def _build_sentences(
+        self,
+        text: str,
+        doc: spacy.tokens.Doc,
+        segments: Optional[Sequence[TimedSegment]] = None,
+    ) -> list[str]:
+        """
+        Split text into sentences, falling back to segment pauses or fixed word windows
+        when auto-generated captions lack punctuation.
+        """
+        words = text.split()
+        if not words:
+            return []
+
+        punct_count = len(_PUNCT_COUNT_RE.findall(text))
+        is_unpunctuated = len(words) >= 30 and (punct_count == 0 or (len(words) / punct_count) > 40)
+
+        if not is_unpunctuated:
+            sents = [sent.text.strip() for sent in doc.sents if sent.text.strip()]
+            if len(sents) > 1 or len(words) < 40:
+                return sents
+
+        # Fallback for unpunctuated captions: group by segment pause >= 1.5s or ~25 words
+        if segments and len(segments) > 1:
+            grouped: list[str] = []
+            buf: list[str] = []
+            buf_words = 0
+            prev_end: Optional[float] = None
+            for seg in segments:
+                seg_text = seg.text.strip()
+                if not seg_text:
+                    continue
+                gap = (seg.start_seconds - prev_end) if prev_end is not None else 0.0
+                if buf and (gap >= 1.5 or buf_words >= UNPUNCTUATED_WORDS_PER_SENTENCE):
+                    grouped.append(" ".join(buf))
+                    buf = []
+                    buf_words = 0
+                buf.append(seg_text)
+                buf_words += len(seg_text.split())
+                prev_end = seg.end_seconds
+            if buf:
+                grouped.append(" ".join(buf))
+            if grouped:
+                return grouped
+
+        return [
+            " ".join(words[i : i + UNPUNCTUATED_WORDS_PER_SENTENCE])
+            for i in range(0, len(words), UNPUNCTUATED_WORDS_PER_SENTENCE)
+        ]
+
+    def _compute_adjacent_similarities(self, blocks: list[str]) -> list[float]:
+        """Compute TF-IDF cosine similarity between consecutive sentence blocks using numpy."""
+        if len(blocks) < 2:
+            return []
+
+        tokenized_blocks: list[list[str]] = []
+        df: Counter[str] = Counter()
+        for blk in blocks:
+            tokens = [
+                t.lower()
+                for t in _WORD_TOKEN_RE.findall(blk)
+                if t.lower() not in self.pt_stopwords
+            ]
+            tokenized_blocks.append(tokens)
+            for unique_tok in set(tokens):
+                df[unique_tok] += 1
+
+        vocab = {tok: idx for idx, tok in enumerate(df.keys())}
+        if not vocab:
+            return [1.0] * (len(blocks) - 1)
+
+        n_blocks = len(blocks)
+        matrix = np.zeros((n_blocks, len(vocab)), dtype=np.float32)
+        for row_idx, tokens in enumerate(tokenized_blocks):
+            if not tokens:
+                continue
+            tf = Counter(tokens)
+            total = len(tokens)
+            for tok, count in tf.items():
+                col_idx = vocab[tok]
+                idf = math.log((1 + n_blocks) / (1 + df[tok])) + 1.0
+                matrix[row_idx, col_idx] = (count / total) * idf
+
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        normalized = matrix / norms
+
+        sims: list[float] = []
+        for idx in range(n_blocks - 1):
+            sims.append(float(np.dot(normalized[idx], normalized[idx + 1])))
+        return sims
+
+    def _segment_content(
+        self,
+        text: str,
+        doc: spacy.tokens.Doc,
+        segments: Optional[Sequence[TimedSegment]] = None,
+    ) -> list[str]:
+        """
+        Segment text into cohesive 350-600 word sections using TF-IDF cosine similarity valleys,
+        with PT-BR TextTiling fallback when applicable.
+        """
+        sentences = self._build_sentences(text, doc, segments=segments)
         if not sentences:
             return []
 
-        paragraphs = [
-            " ".join(sentences[i:i + 5]) for i in range(0, len(sentences), 5)
-        ]
-        segmented_text = "\n\n".join(paragraphs)
+        total_words = sum(len(s.split()) for s in sentences)
+        if total_words <= TARGET_MAX_SECTION_WORDS:
+            return [" ".join(sentences)]
 
-        try:
-            return self.tt_tokenizer.tokenize(segmented_text)
-        except Exception:
-            return [segmented_text]
+        # Group sentences into small ~80-word blocks for semantic boundary detection
+        blocks: list[str] = []
+        buf: list[str] = []
+        buf_words = 0
+        for sent in sentences:
+            buf.append(sent)
+            buf_words += len(sent.split())
+            if buf_words >= 80:
+                blocks.append(" ".join(buf))
+                buf = []
+                buf_words = 0
+        if buf:
+            blocks.append(" ".join(buf))
 
-    def _generate_markdown_header(
+        if len(blocks) <= 2:
+            return [" ".join(blocks)]
+
+        sims = self._compute_adjacent_similarities(blocks)
+        mean_sim = float(np.mean(sims)) if sims else 1.0
+        std_sim = float(np.std(sims)) if sims else 0.0
+        drop_threshold = mean_sim - 0.5 * std_sim
+
+        sections: list[str] = []
+        current_blocks: list[str] = []
+        current_words = 0
+
+        for idx, blk in enumerate(blocks):
+            blk_words = len(blk.split())
+            current_blocks.append(blk)
+            current_words += blk_words
+
+            if idx >= len(blocks) - 1:
+                break
+
+            is_valley = sims[idx] <= drop_threshold
+            if (current_words >= TARGET_MIN_SECTION_WORDS and is_valley) or (
+                current_words >= TARGET_MAX_SECTION_WORDS
+            ):
+                sections.append(" ".join(current_blocks))
+                current_blocks = []
+                current_words = 0
+
+        if current_blocks:
+            tail = " ".join(current_blocks)
+            if sections and len(tail.split()) < 120:
+                sections[-1] = f"{sections[-1]} {tail}"
+            else:
+                sections.append(tail)
+
+        if len(sections) <= 1 and len(blocks) >= 6:
+            try:
+                tt_sections = self.tt_tokenizer.tokenize("\n\n".join(blocks))
+                if len(tt_sections) > 1:
+                    return [re.sub(r"\s+", " ", sec).strip() for sec in tt_sections if sec.strip()]
+            except Exception:
+                pass
+
+        return sections
+
+    def _estimate_section_timestamps(
         self,
-        meta: VideoMetadata | dict[str, str],
-        entities: list[str],
-        keywords: list[str],
-    ) -> str:
-        """Generates document header and metadata section."""
-        now = datetime.now()
-        current_date = f"{now.day} de {MONTHS_PT.get(str(now.month), str(now.month))} de {now.year}"
-        main_topic = ", ".join(entities) if entities else "Conteúdo Geral"
-        key_terms = ", ".join(keywords) if keywords else "N/A"
-
-        return (
-            f"# Fonte RAG: {meta['title']}\n\n"
-            "## Metadados do Documento\n"
-            f"- **ID:** {meta['video_id']}\n"
-            f"- **Data da Transcrição:** {current_date}\n"
-            f"- **Data do Evento:** {meta['event_date']}\n"
-            f"- **Assunto Principal:** {main_topic}\n"
-            "- **Público-Alvo:** Líderes, Ekklezia, Mesa do Conselho.\n"
-            f"- **Terminologia Chave:** {key_terms}\n\n"
-        )
-
-    def _format_section(self, section_idx: int, section_text: str) -> str:
-        """Formats a single thematic section with tags and title."""
-        sec_keywords = [
-            kw[0] for kw in self.sec_kw_extractor.extract_keywords(section_text)
-        ]
-        title_topic = sec_keywords[0].capitalize() if sec_keywords else "Desenvolvimento"
-        tags = " ".join(f"#{kw.replace(' ', '')}" for kw in sec_keywords)
-
-        return (
-            f"### Seção {section_idx}: {title_topic}\n"
-            f"**Tags:** {tags}\n\n"
-            f"{section_text.strip()}\n\n"
-        )
-
-    def _generate_markdown_output(
-        self,
-        meta: VideoMetadata | dict[str, str],
-        entities: list[str],
-        keywords: list[str],
         sections: list[str],
-    ) -> str:
-        """Combines header and thematic sections into final markdown."""
-        output = [self._generate_markdown_header(meta, entities, keywords), "## Seções Temáticas\n"]
-        for idx, section in enumerate(sections, 1):
-            output.append(self._format_section(idx, section))
-        return "".join(output)
+        segments: Optional[Sequence[TimedSegment]],
+    ) -> list[Optional[str]]:
+        """Map each section to its starting timestamp using timed segments when available."""
+        if not segments:
+            return [None] * len(sections)
 
-    def process(self, text: str, meta: VideoMetadata | dict[str, str]) -> str:
-        """Executes full NLP pipeline: cleaning, extraction, segmentation, and formatting."""
-        cleaned_text = self.clean_filler_words(text)
-        doc = self.nlp(cleaned_text)
+        total_seg_words = sum(max(1, len(seg.text.split())) for seg in segments)
+        cumulative_words: list[tuple[int, float]] = []
+        running = 0
+        for seg in segments:
+            cumulative_words.append((running, seg.start_seconds))
+            running += max(1, len(seg.text.split()))
 
-        keywords = self._extract_keywords(cleaned_text)
+        total_sec_words = max(1, sum(len(sec.split()) for sec in sections))
+        timestamps: list[Optional[str]] = []
+        word_cursor = 0
+
+        for idx, sec in enumerate(sections):
+            if idx == 0:
+                timestamps.append(format_timestamp(segments[0].start_seconds))
+            else:
+                target_seg_word = int((word_cursor / total_sec_words) * total_seg_words)
+                matched_sec = segments[0].start_seconds
+                for seg_word_start, seg_start_sec in cumulative_words:
+                    if seg_word_start <= target_seg_word:
+                        matched_sec = seg_start_sec
+                    else:
+                        break
+                timestamps.append(format_timestamp(matched_sec))
+            word_cursor += len(sec.split())
+
+        return timestamps
+
+    def _build_executive_summary(self, sentences: list[str], title: str, main_topics: list[str]) -> str:
+        """Build a concise 1-2 sentence executive summary without greeting noise."""
+        informative: list[str] = []
+        for sent in sentences:
+            lower = sent.lower()
+            if len(informative) == 0 and any(g in lower for g in ("olá a todos", "bem-vindos", "bom dia", "boa noite")):
+                if len(sentences) > 1:
+                    continue
+            informative.append(sent.strip())
+            if len(" ".join(informative).split()) >= 45 or len(informative) >= 2:
+                break
+
+        if informative:
+            return " ".join(informative)
+        topics_text = ", ".join(main_topics) if main_topics else "temas estratégicos e bíblicos"
+        return f"Transcrição estruturada de {title} abordando {topics_text}."
+
+    def process_to_document(
+        self,
+        text: str,
+        meta: VideoMetadata | dict[str, Any],
+        segments: Optional[Sequence[TimedSegment]] = None,
+    ) -> RagDocument:
+        """Execute full local NLP pipeline and return a structured RagDocument."""
+        doc = self.nlp(text)
+        keywords = self._extract_keywords(text, limit=8)
         entities = self._extract_entities(doc)
-        sections = self._segment_content(doc)
 
-        return self._generate_markdown_output(meta, entities, keywords, sections)
+        main_topics = list(dict.fromkeys([*entities, *keywords[:3]]))[:4]
+        if not main_topics:
+            main_topics = ["Conteúdo Geral"]
+
+        sentences = self._build_sentences(text, doc, segments=segments)
+        sections_text = self._segment_content(text, doc, segments=segments)
+        section_timestamps = self._estimate_section_timestamps(sections_text, segments)
+
+        title = meta.title if isinstance(meta, VideoMetadata) else str(meta.get("title", "Documento"))
+        event_date = (
+            meta.event_date if isinstance(meta, VideoMetadata) else str(meta.get("event_date", "N/A"))
+        )
+
+        rag_sections: list[RagSection] = []
+        all_refs = extract_biblical_references(text)
+
+        for idx, sec_text in enumerate(sections_text):
+            sec_keywords = [
+                kw[0]
+                for kw in self.sec_kw_extractor.extract_keywords(sec_text)
+                if self._is_meaningful_phrase(kw[0])
+            ]
+            sec_title = sec_keywords[0].capitalize() if sec_keywords else f"Seção Temática {idx + 1}"
+            tags = sec_keywords[:4] if sec_keywords else [t.replace(" ", "") for t in main_topics[:2]]
+            sec_refs = extract_biblical_references(sec_text)
+
+            topic_hint = ", ".join(sec_keywords[:3]) if sec_keywords else ", ".join(main_topics[:2])
+            date_clause = f" ({event_date})" if event_date != "N/A" else ""
+            context_prefix = (
+                f"Trecho de '{title}'{date_clause}, tratando sobre {topic_hint}."
+            )
+
+            rag_sections.append(
+                RagSection(
+                    title=sec_title,
+                    start_timestamp=section_timestamps[idx] if idx < len(section_timestamps) else None,
+                    context_prefix=context_prefix,
+                    tags=tags,
+                    biblical_references=sec_refs,
+                    content=sec_text.strip(),
+                )
+            )
+
+        return RagDocument(
+            main_topics=main_topics,
+            key_terminology=keywords,
+            target_audience="Líderes, Ekklezia, Mesa do Conselho.",
+            executive_summary=self._build_executive_summary(sentences, title, main_topics),
+            biblical_references=all_refs,
+            sections=rag_sections,
+        )
+
+    def process(
+        self,
+        text: str,
+        meta: VideoMetadata | dict[str, Any],
+        segments: Optional[Sequence[TimedSegment]] = None,
+        original_content: Optional[str] = None,
+        append_original: bool = True,
+    ) -> str:
+        """Executes full NLP pipeline and renders the final Markdown document."""
+        rag_doc = self.process_to_document(text, meta, segments=segments)
+        return render_markdown(
+            doc=rag_doc,
+            meta=meta,
+            original_content=original_content if original_content is not None else text,
+            append_original=append_original,
+        )
 
 
 # --- File Operations & Orchestration ---
+
 
 def format_duration(seconds: float) -> str:
     """Formats seconds into a human-readable duration string."""
@@ -475,19 +508,13 @@ def get_files_to_process(
 
 def _read_file_content(file_path: Path) -> str:
     """Reads file content and applies initial cleaning for SRT or VTT files."""
-    content = file_path.read_text(encoding="utf-8-sig")
-    suffix = file_path.suffix.lower()
-    if suffix == ".srt":
-        content = clean_srt_content(content)
-    elif suffix == ".vtt":
-        content = clean_vtt_content(content)
-    return content
+    clean_text, _ = read_transcript_file(file_path)
+    return clean_text
 
 
-def _save_rag_result(output_path: Path, final_text: str, original_content: str) -> None:
-    """Saves final RAG markdown and appends original transcription."""
-    output_content = f"{final_text}\n\n---\n\n## Transcrição Completa Original\n\n{original_content}"
-    output_path.write_text(output_content, encoding="utf-8")
+def _save_rag_result(output_path: Path, markdown_text: str) -> None:
+    """Saves final RAG markdown document to disk."""
+    output_path.write_text(markdown_text, encoding="utf-8")
 
 
 def process_single_file(
@@ -495,31 +522,56 @@ def process_single_file(
     output_dir: Path,
     rules: Sequence[Rule],
     processor: HeuristicProcessor,
+    *,
+    force: bool = False,
+    export_jsonl_flag: bool = False,
+    append_original: bool = True,
 ) -> Path | None:
-    """Processes a single transcript file and saves its RAG version."""
-    try:
-        output_path = output_dir / f"{file_path.stem}_rag.txt"
-        logger.info(f"Processing: {file_path.name}")
+    """Processes a single transcript file and saves its RAG Markdown (and optional JSONL)."""
+    output_path = output_dir / f"{file_path.stem}_rag.md"
+    if not force and output_path.exists():
+        logger.info(f"Skipping (already processed): {file_path.name}")
+        return output_path
 
-        content = _read_file_content(file_path)
-        clean_content = sanitize_transcript_text(content)
+    try:
+        logger.info(f"Processing: {file_path.name}")
+        original_clean_content, segments = read_transcript_file(file_path)
+        if not original_clean_content.strip():
+            logger.warning(f"Empty transcript file: {file_path.name}")
+            return None
+
+        # Sanitize and enforce rules.txt BEFORE NLP extraction and segmentation
+        clean_content = sanitize_transcript_text(
+            original_clean_content,
+            custom_rules=rules,
+        )
         metadata = extract_metadata_from_filename(file_path.name)
 
-        processed_text = processor.process(clean_content, metadata)
-        final_text = enforce_terminology(processed_text, rules)
-
-        _save_rag_result(output_path, final_text, content)
+        rag_doc = processor.process_to_document(clean_content, metadata, segments=segments)
+        markdown_output = render_markdown(
+            doc=rag_doc,
+            meta=metadata,
+            original_content=original_clean_content,
+            append_original=append_original,
+        )
+        _save_rag_result(output_path, markdown_output)
         logger.info(f"Saved: {output_path}")
+
+        if export_jsonl_flag:
+            jsonl_path = output_path.with_suffix(".jsonl")
+            export_jsonl(doc=rag_doc, meta=metadata, output_path=jsonl_path)
+            logger.info(f"Exported JSONL: {jsonl_path}")
+
         return output_path
-    except Exception as e:
-        logger.error(f"Error processing {file_path.name}: {e}", exc_info=True)
+    except Exception as exc:
+        logger.error(f"Error processing {file_path.name}: {exc}", exc_info=True)
         return None
 
 
 def _parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """Configures and parses CLI arguments."""
     parser = argparse.ArgumentParser(
-        description="Processador local heurístico de transcrições para RAG (spaCy + YAKE).",
+        description="Processador local heurístico de transcrições para RAG (spaCy + YAKE + Chunking Semântico).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Exemplos de uso:\n"
@@ -527,7 +579,7 @@ def _parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace
             "  python rag_processor_local.py *.vtt                   # Máscara de arquivos\n"
             "  python rag_processor_local.py pasta*/*.vtt            # Máscara de pastas e arquivos\n"
             "  python rag_processor_local.py ./transcricoes -r       # Pasta inteira (recursivo)\n"
-            "  python rag_processor_local.py **/*.vtt -o ./saida     # Subpastas + diretório de saída"
+            "  python rag_processor_local.py **/*.vtt -o ./saida --export-jsonl"
         ),
     )
     parser.add_argument(
@@ -544,6 +596,21 @@ def _parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace
         help="Busca subpastas recursivamente ao informar diretórios",
     )
     parser.add_argument("--rules", default="rules.txt", help="Caminho para o arquivo de regras")
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Reprocessa arquivos mesmo que o _rag.md de saída já exista",
+    )
+    parser.add_argument(
+        "--export-jsonl",
+        action="store_true",
+        help="Exporta também chunks limpos em formato .jsonl para bancos vetoriais",
+    )
+    parser.add_argument(
+        "--no-append-raw",
+        action="store_true",
+        help="Omite a seção final com a transcrição completa original no arquivo .md",
+    )
     parser.add_argument("--dir", default=None, help="(Opcional) Diretório base de entrada")
     parser.add_argument("--files", nargs="+", help="(Legado) Filtros de arquivos específicos")
     return parser.parse_args(argv)
@@ -571,7 +638,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if explicit_output_dir is not None:
         explicit_output_dir.mkdir(parents=True, exist_ok=True)
 
-    rules = load_rules(args.rules)
+    rules = load_rules(args.rules, base_dir=SCRIPT_DIR)
     processor = HeuristicProcessor()
 
     logger.info(f"Processing {len(files_to_process)} files heuristically...")
@@ -580,7 +647,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for file_path in files_to_process:
         target_output_dir = explicit_output_dir if explicit_output_dir is not None else file_path.parent
         target_output_dir.mkdir(parents=True, exist_ok=True)
-        process_single_file(file_path, target_output_dir, rules, processor)
+        process_single_file(
+            file_path,
+            target_output_dir,
+            rules,
+            processor,
+            force=args.force,
+            export_jsonl_flag=args.export_jsonl,
+            append_original=not args.no_append_raw,
+        )
 
     elapsed = time.perf_counter() - start_time
     logger.info(f"Batch completed in {format_duration(elapsed)}.")

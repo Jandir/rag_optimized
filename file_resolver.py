@@ -21,6 +21,11 @@ EXCLUDED_FILES: frozenset[str] = frozenset({
     "README.md",
     "rag_processor.py",
     "rag_processor_local.py",
+    "subtitle_parser.py",
+    "rules_engine.py",
+    "rag_schema.py",
+    "text_cleaner.py",
+    "file_resolver.py",
 })
 EXCLUDED_DIRS: frozenset[str] = frozenset({
     ".git",
@@ -41,6 +46,7 @@ def is_supported_file(
         path.is_file()
         and path.suffix.lower() in SUPPORTED_EXTENSIONS
         and "_rag" not in path.name
+        and not path.stem.endswith("_raw")
         and path.name not in excluded_files
         and not path.name.startswith(".")
     )
@@ -141,7 +147,11 @@ def _resolve_single_target(
     literal = Path(effective)
     if literal.exists():
         if literal.is_file():
-            if literal.suffix.lower() in SUPPORTED_EXTENSIONS and "_rag" not in literal.name:
+            if (
+                literal.suffix.lower() in SUPPORTED_EXTENSIONS
+                and "_rag" not in literal.name
+                and not literal.stem.endswith("_raw")
+            ):
                 return [literal]
             logger.warning(f"Unsupported or already processed file ignored: {raw_target}")
             return []

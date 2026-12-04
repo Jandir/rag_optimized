@@ -1,21 +1,26 @@
-import unittest
+import json
 import re
+import tempfile
+import unittest
 from pathlib import Path
 
 from rag_processor_local import (
+    HeuristicProcessor,
     Rule,
     VideoMetadata,
-    clean_srt_content,
-    clean_vtt_content,
-    extract_metadata_from_filename,
-    enforce_terminology,
+    _deduplicate_srt_lines,
+    _handle_partial_overlap,
+    _handle_simple_repetition,
+    _parse_rule_line,
     _parse_srt_blocks,
     _parse_vtt_blocks,
-    _handle_simple_repetition,
-    _handle_partial_overlap,
-    _deduplicate_srt_lines,
-    _parse_rule_line,
+    clean_srt_content,
+    clean_vtt_content,
+    enforce_terminology,
+    extract_metadata_from_filename,
     format_duration,
+    load_rules,
+    process_single_file,
 )
 
 
@@ -40,7 +45,6 @@ How are you
         self.assertEqual(meta.title, "MasterMind Abril 2024")
         self.assertEqual(meta.event_date, "Abril de 2024")
         self.assertEqual(meta.video_id, "N/A")
-        # Dict compatibility
         self.assertEqual(meta["title"], "MasterMind Abril 2024")
         self.assertEqual(meta["event_date"], "Abril de 2024")
 
@@ -130,6 +134,69 @@ How are you
         meta_tr = extract_metadata_from_filename("MasterMind Abr 2024 Transcrição.pt.vtt")
         self.assertEqual(meta_tr.title, "MasterMind Abril 2024")
         self.assertEqual(meta_tr.event_date, "Abril de 2024")
+
+    def test_local_pipeline_rules_before_nlp_and_md_output_and_idempotency(self):
+        processor = HeuristicProcessor()
+        rules = load_rules("rules.txt")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            srt_file = root / "MasterMind Abr 2024 [abc123_-XYZ].srt"
+            srt_file.write_text(
+                "1\n00:00:01,000 --> 00:00:05,000\n"
+                "Olá a todos, bem-vindos a mais um encontro do MasterMind. "
+                "Hoje vamos falar sobre a Ecclesia e os Sete Montanhas em Mateus capítulo 6 versículo 33. "
+                "O Jandi vai explicar melhor os detalhes para a gente.\n",
+                encoding="utf-8",
+            )
+            out_dir = root / "out"
+            out_dir.mkdir()
+
+            out_path = process_single_file(
+                srt_file, out_dir, rules, processor, export_jsonl_flag=True
+            )
+            self.assertIsNotNone(out_path)
+            self.assertEqual(out_path.name, "MasterMind Abr 2024 [abc123_-XYZ]_rag.md")
+
+            md_text = out_path.read_text(encoding="utf-8")
+            self.assertIn("# Fonte RAG: MasterMind Abril 2024", md_text)
+            self.assertIn("Mateus 6:33", md_text)
+            self.assertIn("Sete Montes", md_text)
+            self.assertIn("Ekklezia", md_text)
+            self.assertNotIn("Ekklezia, Ekklezia", md_text)
+            self.assertNotIn("Assunto Principal:** Olá", md_text)
+            self.assertIn("### [00:01]", md_text)
+            self.assertIn("> **Contexto:**", md_text)
+            self.assertIn("## Transcrição Completa Original", md_text)
+            self.assertIn("para a gente", md_text)
+
+            jsonl_path = out_path.with_suffix(".jsonl")
+            self.assertTrue(jsonl_path.exists())
+            jsonl_lines = jsonl_path.read_text(encoding="utf-8").strip().splitlines()
+            self.assertGreaterEqual(len(jsonl_lines), 1)
+            first_chunk = json.loads(jsonl_lines[0])
+            self.assertNotIn("Transcrição Completa Original", first_chunk["text"])
+
+            # Idempotency check: modifying output manually should not be overwritten without force=True
+            out_path.write_text("SENTINEL", encoding="utf-8")
+            process_single_file(srt_file, out_dir, rules, processor, force=False)
+            self.assertEqual(out_path.read_text(encoding="utf-8"), "SENTINEL")
+
+            process_single_file(srt_file, out_dir, rules, processor, force=True, append_original=False)
+            reprocessed = out_path.read_text(encoding="utf-8")
+            self.assertNotEqual(reprocessed, "SENTINEL")
+            self.assertNotIn("## Transcrição Completa Original", reprocessed)
+
+    def test_unpunctuated_long_transcript_segments_cleanly(self):
+        processor = HeuristicProcessor()
+        # Generate ~800 unpunctuated words shifting between two clear lexical topics
+        topic_a = " ".join(["governo", "ekklesia", "reino", "sociedade", "liderança"] * 80)
+        topic_b = " ".join(["finanças", "prosperidade", "mordomia", "semeadura", "colheita"] * 80)
+        unpunctuated_text = f"{topic_a} {topic_b}"
+        meta = VideoMetadata(title="Estudo Longo", event_date="Maio de 2026", video_id="N/A")
+
+        doc = processor.process_to_document(unpunctuated_text, meta)
+        self.assertGreaterEqual(len(doc.sections), 2)
 
 
 if __name__ == "__main__":

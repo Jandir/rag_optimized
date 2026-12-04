@@ -1,96 +1,89 @@
-# RAG Processor 🚀
+# RAG Processor
 
-Este repositório contém ferramentas para transformar transcrições brutas de vídeos em documentos estruturados e semanticamente ricos, otimizados para sistemas de RAG (Retrieval-Augmented Generation).
+Ferramentas para transformar transcrições brutas de vídeos (`.txt`, `.srt`, `.vtt`) em documentos **Markdown (`.md`)** estruturados e otimizados para sistemas de **RAG (Retrieval-Augmented Generation)** e **NotebookLM**, com exportação opcional em **`.jsonl`** para bancos vetoriais.
 
 Existem duas versões do processador disponíveis:
-1.  **Versão LLM (`rag_processor.py`)**: Utiliza a API do Google Gemini para estruturação avançada.
-2.  **Versão Local (`rag_processor_local.py`)**: Utiliza Processamento de Linguagem Natural (NLP) heurístico local, sem custos de API.
+1. **Versão LLM (`rag_processor.py`)**: Utiliza a **Gemini Interactions API** (`google-genai >= 3.5.0`) com **Structured Outputs (Pydantic)**, modelo padrão **`gemini-4-hydrogen`** (ou **`gemini-3.5-flash-lite`** para lotes de alto volume via `--model`).
+2. **Versão Local (`rag_processor_local.py`)**: Utiliza NLP heurístico local (spaCy, YAKE, chunking semântico TF-IDF em NumPy + fallback TextTiling PT-BR) sem custo de API.
 
 ---
 
-## ❓ Por que usar este script?
+## Arquitetura Modular
 
-Transcrições diretas de áudio (`.txt`, `.srt` ou `.vtt`) geralmente apresentam problemas para IA:
-- **Ruído**: Vícios de linguagem e repetições.
-- **Terminologia Inconsistente**: Termos específicos (ex: "Ekklezia", "Sete Montes") podem ser mal interpretados.
-- **Falta de Estrutura**: Dificulta a recuperação precisa de informações.
-
----
-
-## ✨ Funcionalidades (Versão Local Heurística)
-
-A versão local foi recentemente refatorada para seguir padrões de **alta qualidade de código** e **pedagogia**:
-
-- **🧠 Inteligência Local**:
-    - **spaCy**: Identifica entidades (Pessoas, Lugares, Organizações).
-    - **YAKE**: Extrai automaticamente as palavras-chave mais importantes.
-    - **TextTiling**: Segmenta o texto em seções baseadas em mudanças de tópico.
-- **🧹 Limpeza e Sanitização Avançada**:
-    - Algoritmo especializado para legendas "rollup" (remove repetições e timestamps).
-    - **Filtro de Vícios Orais**: Limpa ruídos repetitivos (`"tipo assim"`, `"olha só"`, `"entende?"`, `"amém? amém?"`) e ajusta cacoetes (`"né?"` -> `"não é mesmo?"`).
-    - **Padronização Canônica de Citações Bíblicas**: Transforma falas como *"Mateus capítulo 6 versículo 33"* ou *"Mateus 6 33"* em notação canônica `Mateus 6:33` (cobrindo os 66 livros).
-    - **Mapeamento Fonético & Teológico**: Normalização de nomes e termos teológicos mal transcritos por Whisper/YouTube (`Peter Wagner`, `Kris Vallotton`, `Débora Guillen`, `Rhema`, `Shamar`).
-- **📚 Padrão Ekklezia**: Código escrito com nomenclatura tipada (ex: `video_id_str`, `rules_list`) para máxima clareza.
-- **📖 Comentários Educativos**: O código contém explicações detalhadas para programadores iniciantes.
-- **🧪 Suíte de Testes**: Inclui testes unitários automatizados com `unittest` para garantir a integridade das funções de limpeza, sanitização e metadados.
+- `subtitle_parser.py`: Parsing unificado de `.srt`, `.vtt` e `.txt` com deduplicação *rollup*, decodificação HTML, remoção de BOM e preservação de timestamps (`TimedSegment` e deep links do YouTube).
+- `rules_engine.py`: Carregamento de `rules.txt`, aplicação de terminologia (`enforce_terminology`) e extração de metadados do nome do arquivo.
+- `text_cleaner.py`: Limpeza calibrada de vícios orais, padronização canônica de referências bíblicas (66 livros) e aplicação antecipada das regras de terminologia.
+- `rag_schema.py`: Schemas Pydantic (`RagDocument`, `RagSection`, `RagWindowSections`) e renderizadores determinísticos para `_rag.md` e `_rag.jsonl`.
+- `file_resolver.py`: Resolução de arquivos, pastas e máscaras glob ignorando saídas já processadas (`_rag.*`, `_raw.*`).
 
 ---
 
-## 🚀 Como Usar
+## Principais Melhorias de RAG Implementadas
+
+- **Saída Markdown (`.md`)**: Permite *Markdown-aware chunking* em mecanismos como Google Vertex AI RAG Engine, NotebookLM, OpenAI File Search, AWS Bedrock e LangChain.
+- **Contextual Retrieval**: Cada seção (`### [MM:SS] Título`) recebe um bloco `> **Contexto:** ...` situando o trecho no vídeo, data e tema global, além de deep link com timestamp (`https://youtu.be/<ID>?t=<seg>`) quando há `video_id` e legenda temporizada.
+- **Terminologia Aplicada Antes e Depois**: Regras de `rules.txt` e normalização teológica/bíblica rodam **antes** do Gemini e do NLP local (evitando extração de termos errados) e também após a geração.
+- **Transcrição Completa Preservada ao Final**: Por segurança futura, o arquivo `_rag.md` mantém por padrão a seção separada `## Transcrição Completa Original` ao final (use `--no-append-raw` para omiti-la, e `--export-jsonl` para gerar chunks puros sem o apêndice bruto para bancos vetoriais).
+- **Janelamento para Vídeos Longos (`rag_processor.py`)**: Transcrições extensas são divididas automaticamente em janelas com sobreposição (`--max-window-words`, padrão `3500`), evitando truncamento ou resumo excessivo.
+
+---
+
+## Como Usar
 
 ### Instalação
 
-1. Clone o repositório.
-2. Crie e ative o ambiente virtual:
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
+1. Crie e ative o ambiente virtual:
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
    ```
-3. Instale as dependências:
-   ```bash
+2. Instale as dependências e o modelo de português do spaCy:
+   ```powershell
    pip install -r requirements.txt
-   # Instale o modelo de português do spaCy
-   python3 -m spacy download pt_core_news_sm
+   python -m spacy download pt_core_news_sm
    ```
 
-### Execução da Versão Local (ou `rag_processor.py`)
+### Execução — Versão Gemini (`rag_processor.py`)
 
-Ambos os scripts aceitam parâmetros posicionais intuitivos — arquivos diretos, pastas ou máscaras (globs) para arquivos e subpastas — sem precisar de `--dir` ou `--files`:
+Configure `GEMINI_API_KEY` (e opcionalmente `GEMINI_MODEL`) no `.env`:
+
+```bash
+# Processa arquivos da pasta atual com gemini-4-hydrogen
+python rag_processor.py
+
+# Usa modelo econômico para grandes lotes e exporta JSONL para banco vetorial
+python rag_processor.py ./transcricoes -r -o ./saida --model gemini-3.5-flash-lite --export-jsonl
+
+# Reprocessa arquivos já existentes e ajusta nível de raciocínio
+python rag_processor.py *.vtt --force --thinking-level high
+```
+
+### Execução — Versão Local (`rag_processor_local.py`)
 
 ```bash
 # Processa todos os arquivos (.txt, .srt, .vtt) da pasta atual
 python rag_processor_local.py
 
-# Máscara de arquivos
-python rag_processor_local.py *.vtt
+# Pasta recursiva + diretório de saída + JSONL
+python rag_processor_local.py ./transcricoes -r -o ./processados --export-jsonl
 
-# Máscara de pastas e arquivos
-python rag_processor_local.py pasta*/*.vtt
-
-# Pasta inteira (com -r / --recursive para incluir subpastas) e saída customizada (-o / --output)
-python rag_processor_local.py ./transcricoes -r -o ./processados
-
-# Máscara recursiva em subpastas
-python rag_processor_local.py **/*.vtt
+# Reprocessar arquivos existentes omitindo o apêndice de transcrição completa
+python rag_processor_local.py **/*.vtt --force --no-append-raw
 ```
 
 > As flags legadas `--dir` e `--files` continuam funcionando para compatibilidade.
 
 ---
 
-## 🧪 Testes Unitários
-
-Para garantir que a lógica de limpeza de SRT, sanitização e extração de metadados esteja funcionando:
+## Testes Unitários
 
 ```bash
-python3 -m unittest discover tests
+python -m unittest discover -s tests -v
 ```
 
 ---
 
-## ⚙️ Configuração de Regras (rules.txt)
-
-O arquivo `rules.txt` permite definir substituições de termos. Suporta Regex:
+## Configuração de Regras (`rules.txt`)
 
 ```text
 # Formato: Termo Errado -> Termo Correto
@@ -98,14 +91,5 @@ Sete Montanhas -> Sete Montes
 Ecclesia -> Ekklezia
 
 # Regex (inicie com REGEX:)
-REGEX: (?i)vixe\s+maria -> caramba
+REGEX: (?i)\bpiter\s+uagner\b -> Peter Wagner
 ```
-
----
-
-## 📄 Estrutura do Arquivo Gerado (`_rag.txt`)
-
-O output é um Markdown contendo:
-1.  **Metadados**: Título, Data, ID do Vídeo, Assunto Principal.
-2.  **Seções Temáticas**: Texto dividido por tópicos com Tags sugeridas.
-3.  **Transcrição Original**: O texto bruto completo ao final para referência.
