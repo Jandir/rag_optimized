@@ -6,8 +6,7 @@ from rag_processor import (
     extract_metadata_from_filename,
     enforce_terminology,
     _parse_srt_blocks,
-    _handle_simple_repetition,
-    _handle_partial_overlap
+    _deduplicate_srt_lines
 )
 from text_cleaner import (
     clean_fillers,
@@ -57,6 +56,7 @@ How are you
         blocks = _parse_srt_blocks(srt)
         self.assertEqual(blocks, ["Bold text"])
 
+<<<<<<< HEAD
     def test_handle_simple_repetition(self):
         prev = "O reino de Deus"
         curr = "O reino de Deus está próximo"
@@ -114,3 +114,9 @@ How are you
 
 if __name__ == '__main__':
     unittest.main()
+=======
+def test_deduplicate_partial_overlap():
+    blocks = ["Linha 1\nLinha 2", "Linha 2\nLinha 3"]
+    result = _deduplicate_srt_lines(blocks)
+    assert result == ["Linha 1\nLinha 2", "Linha 3"]
+>>>>>>> 3c9bd6779a17c32345d53649665b929415f321d5
