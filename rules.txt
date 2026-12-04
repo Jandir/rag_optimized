@@ -8,5 +8,14 @@ Eclesia -> Ekklezia
 Eklezia -> Ekklezia
 Jandi -> Jandir
 
-# Exemplo de Regex (prefixar com REGEX:)
-# REGEX: (?i)exemplo -> Substituição
+# Nomes Próprios e Mapeamento Fonético (provenientes do CLEANER)
+REGEX: (?i)\bpiter\s+uagner\b -> Peter Wagner
+REGEX: (?i)\bcris\s+valoton\b -> Kris Vallotton
+REGEX: (?i)\bdeboraguillen\b -> Débora Guillen
+REGEX: (?i)\bguilen\b -> Guillen
+REGEX: (?i)\brema\b -> Rhema
+REGEX: (?i)\bshamar\b -> Shamar
+REGEX: (?i)\bshabat\b -> Shabbat
+REGEX: (?i)\bxalom\b -> Shalom
+REGEX: (?i)\bimparti[çc][ãa]o\b -> Impartição
+

@@ -16,16 +16,18 @@ Key Features:
 import os
 import sys
 import re
+import html
 import argparse
 import logging
 import time
-import glob
+from pathlib import Path
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Any
 
 from google import genai
 from dotenv import load_dotenv
+from file_resolver import EXCLUDED_FILES as EXCLUDED_FILES_SET, resolve_input_files
 
 # --- EDUCATIVO: O QUE ESTE SCRIPT FAZ? ---
 # Este script automatiza a transformação de transcrições de vídeo brutas (do YouTube ou arquivos .srt)
@@ -42,11 +44,6 @@ MONTHS_PT_DICT: Dict[str, str] = {
     "9": "Setembro", "10": "Outubro", "11": "Novembro", "12": "Dezembro"
 }
 
-EXCLUDED_FILES_SET: set[str] = {
-    "historico.txt", "cookies.txt", "requirements.txt", "rules.txt",
-    "LICENSE", "README.md", "rag_processor.py", "rag_processor_local.py"
-}
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
@@ -61,14 +58,25 @@ SCRIPT_DIR_PATH: str = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(SCRIPT_DIR_PATH, '.env'))
 load_dotenv(os.path.join(SCRIPT_DIR_PATH, 'to-notion', '.env'))
 
+from text_cleaner import sanitize_transcript_text
+
 GEMINI_API_KEY: Optional[str] = os.getenv("GEMINI_API_KEY")
 
-if not GEMINI_API_KEY:
-    logger.error("API KEY não encontrada! Verifique o arquivo .env.")
-    sys.exit(1)
+def _ensure_gemini_api_key(api_key: Optional[str] = None) -> str:
+    """Garante que a chave da API do Gemini esteja disponível para chamadas com LLM."""
+    key = api_key or GEMINI_API_KEY or os.getenv("GEMINI_API_KEY")
+    if not key:
+        logger.error("API KEY não encontrada! Verifique o arquivo .env ou configure GEMINI_API_KEY.")
+        sys.exit(1)
+    return key
 # --- Funções Auxiliares (Helper Functions) ---
 
 HTML_TAG_PATTERN: re.Pattern = re.compile(r'<[^>]*>')
+VTT_HEADER_BLOCK_PATTERN: re.Pattern = re.compile(r'^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)', re.IGNORECASE)
+FILENAME_CLEAN_SUFFIX_PATTERN: re.Pattern = re.compile(
+    r'(?:\s+Transcrição)?(?:\.[a-z]{2}(?:-[A-Za-z]{2,4})?)?\.(?:txt|srt|vtt)$',
+    re.IGNORECASE,
+)
 
 def _parse_srt_blocks(content_str: str) -> List[str]:
     """Extrai blocos de texto de conteúdo SRT, removendo tags HTML."""
@@ -134,6 +142,42 @@ def clean_srt_content(content_str: str) -> str:
     blocks_list: List[str] = _parse_srt_blocks(content_str)
     cleaned_lines_list: List[str] = _deduplicate_srt_lines(blocks_list)
     return ' '.join(cleaned_lines_list)
+
+def _parse_vtt_blocks(content_str: str) -> List[str]:
+    """Extrai blocos de texto limpo de conteúdo WebVTT (.vtt)."""
+    blocks_list: List[str] = []
+    for block_str in re.split(r'\n{2,}', content_str):
+        lines_list: List[str] = [line for line in block_str.split('\n') if line.strip()]
+        if not lines_list:
+            continue
+        if VTT_HEADER_BLOCK_PATTERN.match(lines_list[0].strip()):
+            continue
+
+        arrow_idx_int: int = block_str.find('-->')
+        if arrow_idx_int == -1:
+            continue
+        eol_idx_int: int = block_str.find('\n', arrow_idx_int)
+        if eol_idx_int == -1:
+            continue
+
+        raw_text_str: str = block_str[eol_idx_int + 1:].strip()
+        raw_text_str = HTML_TAG_PATTERN.sub('', raw_text_str)
+        raw_text_str = html.unescape(raw_text_str).replace('\xa0', ' ')
+        cleaned_block_lines: List[str] = [
+            re.sub(r'[ \t]+', ' ', line).strip()
+            for line in raw_text_str.split('\n')
+            if line.strip()
+        ]
+        if cleaned_block_lines:
+            blocks_list.append('\n'.join(cleaned_block_lines))
+    return blocks_list
+
+def clean_vtt_content(content_str: str) -> str:
+    """Limpa arquivos .vtt removendo cabeçalhos, tempos, tags e deduplicando rollup."""
+    normalized_str: str = content_str.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+    blocks_list: List[str] = _parse_vtt_blocks(normalized_str)
+    cleaned_lines_list: List[str] = _deduplicate_srt_lines(blocks_list)
+    return re.sub(r'\s+', ' ', ' '.join(cleaned_lines_list)).strip()
 
 def format_duration(seconds_float: float) -> str:
     """Formata segundos em uma string legível (ex: 1h 2m 3s)."""
@@ -234,13 +278,7 @@ def _extract_video_id(clean_name_str: str) -> str:
 
 def extract_metadata_from_filename(filename_str: str) -> Dict[str, str]:
     """Extrai título, data e ID do vídeo de forma modular."""
-    clean_name_str: str = (
-        filename_str.replace(" Transcrição.txt", "")
-        .replace(".txt", "")
-        .replace(" Transcrição.srt", "")
-        .replace(".srt", "")
-        .strip()
-    )
+    clean_name_str: str = FILENAME_CLEAN_SUFFIX_PATTERN.sub('', filename_str).strip()
 
     event_date_str: str = _extract_event_date(clean_name_str)
     video_id_str: str = _extract_video_id(clean_name_str)
@@ -261,8 +299,9 @@ class GeminiProcessor:
     Responsável por formatar os prompts, enviar o texto e tratar erros/limites de cota.
     """
     
-    def __init__(self, api_key_str: str):
-        self.client_obj = genai.Client(api_key=api_key_str)
+    def __init__(self, api_key_str: Optional[str] = None):
+        valid_key = _ensure_gemini_api_key(api_key_str)
+        self.client_obj = genai.Client(api_key=valid_key)
         self.model_name_str = "gemini-2.0-flash" # Atualizado para a versão flash mais recente
 
     def _get_rag_prompt(self, text_str: str, filename_str: str, title_str: str, current_date_str: str, event_date_str: str, video_id_str: str) -> str:
@@ -343,39 +382,32 @@ class GeminiProcessor:
         
         return self._call_gemini_api(prompt_str, filename_str, max_retries_int)
 
-def get_files_to_process(input_dir_path: str, specific_files_list: Optional[List[str]] = None) -> List[str]:
+def get_files_to_process(
+    input_dir_path: str,
+    specific_files_list: Optional[List[str]] = None,
+    recursive: bool = False,
+) -> List[str]:
     """Filtra os arquivos no diretório com base na extensão e na lista de exclusão."""
-    all_files_list: List[str] = [
-        f for f in os.listdir(input_dir_path)
-        if (f.endswith('.txt') or f.endswith('.srt'))
-        and "_rag" not in f
-        and f not in EXCLUDED_FILES_SET
-        and not f.startswith(".")
-    ]
-    
-    if specific_files_list:
-        expanded_patterns_set = set()
-        for pattern_str in specific_files_list:
-            glob_path_str = os.path.join(input_dir_path, pattern_str)
-            matches_list = glob.glob(glob_path_str)
-            if matches_list:
-                 for match_str in matches_list:
-                      expanded_patterns_set.add(os.path.basename(match_str))
-            else:
-                 expanded_patterns_set.add(pattern_str)
-        return [f for f in all_files_list if f in expanded_patterns_set]
-        
-    return all_files_list
+    resolved_paths = resolve_input_files(
+        base_dir=input_dir_path,
+        legacy_files=specific_files_list,
+        recursive=recursive,
+    )
+    return [str(path) for path in resolved_paths]
 
 def _read_file_content(file_path_str: str) -> str:
     """Lê e realiza limpeza inicial do conteúdo do arquivo."""
     filename_str: str = os.path.basename(file_path_str)
-    with open(file_path_str, 'r', encoding='utf-8') as f_obj:
+    with open(file_path_str, 'r', encoding='utf-8-sig') as f_obj:
         content_str: str = f_obj.read()
 
-    if filename_str.lower().endswith('.srt'):
+    lower_name = filename_str.lower()
+    if lower_name.endswith('.srt'):
         logger.info(f"Limpando SRT: {filename_str}")
         content_str = clean_srt_content(content_str)
+    elif lower_name.endswith('.vtt'):
+        logger.info(f"Limpando VTT: {filename_str}")
+        content_str = clean_vtt_content(content_str)
     return content_str
 
 def _get_output_path(file_path_str: str, output_dir_path: str) -> str:
@@ -397,8 +429,9 @@ def process_single_file(
     rules_list: List[Dict[str, Any]],
     processor_obj: GeminiProcessor
 ) -> None:
-    """Processa um único arquivo (.txt ou .srt) de forma modular."""
+    """Processa um único arquivo (.txt, .srt ou .vtt) de forma modular."""
     filename_str: str = os.path.basename(file_path_str)
+    os.makedirs(output_dir_path, exist_ok=True)
     output_path_str: str = _get_output_path(file_path_str, output_dir_path)
 
     # Idempotência: pula se já processado
@@ -412,10 +445,13 @@ def process_single_file(
             logger.warning(f"Arquivo vazio: {filename_str}")
             return
 
+        # Sanitização pré-RAG (filtros do CLEANER: fillers, referências bíblicas e termos)
+        clean_input_text_str: str = sanitize_transcript_text(content_str)
+
         meta_dict: Dict[str, str] = extract_metadata_from_filename(filename_str)
 
         # Processamento com IA
-        optimized_text_str: str = processor_obj.process(content_str, filename_str, meta_dict)
+        optimized_text_str: str = processor_obj.process(clean_input_text_str, filename_str, meta_dict)
         if not optimized_text_str:
             logger.error(f"IA falhou em {filename_str}")
             return
@@ -431,20 +467,42 @@ def process_single_file(
 
 # --- Ponto de Entrada (Main) ---
 
-def _parse_arguments() -> argparse.Namespace:
+def _parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Configura e analisa os argumentos de linha de comando."""
-    parser_obj = argparse.ArgumentParser(description="Processador de Transcrições para RAG (Gemini).")
-    parser_obj.add_argument("--dir", default=".", help="Diretório de entrada")
-    parser_obj.add_argument("--output", help="Diretório de saída")
-    parser_obj.add_argument("--workers", type=int, default=3, help="Número de threads simultâneas")
+    parser_obj = argparse.ArgumentParser(
+        description="Processador de Transcrições para RAG (Gemini).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Exemplos de uso:\n"
+            "  python rag_processor.py                         # Pasta atual\n"
+            "  python rag_processor.py *.vtt                   # Máscara de arquivos\n"
+            "  python rag_processor.py pasta*/*.vtt            # Máscara de pastas e arquivos\n"
+            "  python rag_processor.py ./transcricoes -r       # Pasta inteira (recursivo)\n"
+            "  python rag_processor.py **/*.vtt -o ./saida     # Subpastas + diretório de saída"
+        ),
+    )
+    parser_obj.add_argument(
+        "inputs",
+        nargs="*",
+        metavar="ENTRADA",
+        help="Arquivos, pastas ou máscaras (ex: *.vtt, pasta*/*.srt, **/*.vtt). Padrão: pasta atual.",
+    )
+    parser_obj.add_argument("-o", "--output", help="Diretório de saída (padrão: mesma pasta de cada arquivo)")
+    parser_obj.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help="Busca subpastas recursivamente ao informar diretórios",
+    )
+    parser_obj.add_argument("-w", "--workers", type=int, default=3, help="Número de threads simultâneas")
     parser_obj.add_argument("--rules", default="rules.txt", help="Arquivo de regras")
-    parser_obj.add_argument("--files", nargs='+', help="Filtros de arquivos específicos")
-    return parser_obj.parse_args()
+    parser_obj.add_argument("--dir", default=None, help="(Opcional) Diretório base de entrada")
+    parser_obj.add_argument("--files", nargs='+', help="(Legado) Filtros de arquivos específicos")
+    return parser_obj.parse_args(argv)
 
 def _orchestrate_parallel_processing(
-    input_dir_path: str,
-    output_dir_path: str,
-    files_list: List[str],
+    files_list: List[Path],
+    explicit_output_dir: Optional[str],
     workers_int: int,
     rules_list: List[Dict[str, Any]],
     processor_obj: GeminiProcessor
@@ -455,11 +513,11 @@ def _orchestrate_parallel_processing(
         futures_dict: Dict[Any, str] = {
             executor.submit(
                 process_single_file,
-                os.path.join(input_dir_path, f),
-                output_dir_path,
+                str(file_path),
+                explicit_output_dir if explicit_output_dir else str(file_path.parent),
                 rules_list,
                 processor_obj
-            ): f for f in files_list
+            ): file_path.name for file_path in files_list
         }
 
         for i_int, future_obj in enumerate(as_completed(futures_dict), 1):
@@ -470,22 +528,27 @@ def _orchestrate_parallel_processing(
             except Exception as error_obj:
                 logger.error(f"[{i_int}/{total_files_int}] Falha crítica para {filename_str}: {error_obj}")
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None) -> None:
     """Ponto de entrada coordenador do script."""
-    args_obj: argparse.Namespace = _parse_arguments()
+    args_obj: argparse.Namespace = _parse_arguments(argv)
 
-    input_dir_path: str = args_obj.dir
-    if not os.path.exists(input_dir_path):
-        logger.error(f"Diretório não encontrado: {input_dir_path}")
+    if args_obj.dir is not None and not os.path.exists(args_obj.dir):
+        logger.error(f"Diretório não encontrado: {args_obj.dir}")
         return
 
-    output_dir_path: str = args_obj.output if args_obj.output else input_dir_path
-    os.makedirs(output_dir_path, exist_ok=True)
-
-    files_to_process_list: List[str] = get_files_to_process(input_dir_path, args_obj.files)
+    files_to_process_list: List[Path] = resolve_input_files(
+        targets=args_obj.inputs,
+        base_dir=args_obj.dir,
+        legacy_files=args_obj.files,
+        recursive=args_obj.recursive,
+    )
     if not files_to_process_list:
         logger.info("Nenhuma transcrição nova encontrada.")
         return
+
+    explicit_output_dir: Optional[str] = args_obj.output
+    if explicit_output_dir:
+        os.makedirs(explicit_output_dir, exist_ok=True)
 
     logger.info(f"Encontrados {len(files_to_process_list)} arquivos. Processando com {args_obj.workers} workers...")
 
@@ -494,7 +557,7 @@ def main() -> None:
 
     start_time_float: float = time.time()
     _orchestrate_parallel_processing(
-        input_dir_path, output_dir_path, files_to_process_list,
+        files_to_process_list, explicit_output_dir,
         args_obj.workers, rules_list, processor_obj
     )
 

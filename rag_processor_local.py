@@ -1,407 +1,591 @@
 #!/usr/bin/env python3
 """
-Script: rag_processor_local.py
-Descrição: Automatiza a adaptação de transcrições de vídeo para RAG usando NLP heurístico local.
-           Usa spaCy para NER, YAKE para palavras-chave e TextTiling para segmentação.
-           Mantém as regras de terminologia (Sete Montes, Ekklezia, etc.).
+RAG Processor Local - NLP Heuristic Video Transcript Transformer
+================================================================
+Automates the adaptation of video transcripts for RAG using local NLP heuristics.
+Uses spaCy for NER/sentencizer, YAKE for keyword extraction, and TextTiling for segmentation.
+Maintains terminology rules (Sete Montes, Ekklezia, etc.) without external paid APIs.
 """
 
-import os
-import sys
-import re
+from __future__ import annotations
+
 import argparse
+import html
 import logging
+import re
+import sys
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Dict, List, Optional, Any
+from pathlib import Path
+from typing import Any, Optional
+
+from dotenv import load_dotenv
+import nltk
+from nltk.tokenize.texttiling import TextTilingTokenizer
 import spacy
 import yake
-from nltk.tokenize.texttiling import TextTilingTokenizer
-from dotenv import load_dotenv
-
-# --- EDUCATIVO: O QUE ESTE SCRIPT FAZ? ---
-# Este script pega transcrições de vídeo (em formato .txt ou .srt) e as prepara para sistemas de RAG.
-# RAG é uma técnica onde a IA "lê" seus documentos para responder perguntas.
-# O script limpa o texto, extrai palavras-chave, identifica tópicos e organiza tudo em Markdown.
+from file_resolver import EXCLUDED_FILES, SUPPORTED_EXTENSIONS, resolve_input_files
+from text_cleaner import sanitize_transcript_text
 
 # --- Constants & Configuration ---
-MONTHS_PT_DICT: Dict[str, str] = {
+
+MONTHS_PT: dict[str, str] = {
     "Jan": "Janeiro", "Fev": "Fevereiro", "Mar": "Março", "Abr": "Abril",
     "Mai": "Maio", "Jun": "Junho", "Jul": "Julho", "Ago": "Agosto",
     "Set": "Setembro", "Out": "Outubro", "Nov": "Novembro", "Dez": "Dezembro",
     "1": "Janeiro", "2": "Fevereiro", "3": "Março", "4": "Abril",
     "5": "Maio", "6": "Junho", "7": "Julho", "8": "Agosto",
-    "9": "Setembro", "10": "Outubro", "11": "Novembro", "12": "Dezembro"
+    "9": "Setembro", "10": "Outubro", "11": "Novembro", "12": "Dezembro",
 }
 
-EXCLUDED_FILES_SET: set[str] = {
-    "historico.txt", "cookies.txt", "requirements.txt", "rules.txt",
-    "LICENSE", "README.md", "rag_processor.py", "rag_processor_local.py"
-}
+HTML_TAG_PATTERN: re.Pattern[str] = re.compile(r"<[^>]*>")
+VTT_HEADER_BLOCK_PATTERN: re.Pattern[str] = re.compile(
+    r"^(?:WEBVTT|NOTE|STYLE|REGION)(?:\s|$)",
+    re.IGNORECASE,
+)
+FILENAME_CLEAN_SUFFIX_PATTERN: re.Pattern[str] = re.compile(
+    r"(?:\s+Transcrição)?(?:\.[a-z]{2}(?:-[A-Za-z]{2,4})?)?\.(?:txt|srt|vtt)$",
+    re.IGNORECASE,
+)
+MONTH_YEAR_PATTERN: re.Pattern[str] = re.compile(
+    r"(Jan|Fev|Mar|Abr|Mai|Jun|Jul|Ago|Set|Out|Nov|Dez)\s+(\d{4})",
+    re.IGNORECASE,
+)
+YOUTUBE_ID_PATTERN: re.Pattern[str] = re.compile(r"(?:\[|[-_])([a-zA-Z0-9_-]{11})(?:\])?$")
+FILLER_WORDS_PATTERN: re.Pattern[str] = re.compile(
+    r"\b(?:ne|então|tipo|sabe|pra|tá|gente)\b",
+    re.IGNORECASE,
+)
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger: logging.Logger = logging.getLogger(__name__)
 
-SCRIPT_DIR_PATH: str = os.path.dirname(os.path.abspath(__file__))
-load_dotenv(os.path.join(SCRIPT_DIR_PATH, '.env'))
+SCRIPT_DIR: Path = Path(__file__).resolve().parent
+load_dotenv(SCRIPT_DIR / ".env")
 
-# --- Helper Functions ---
 
-HTML_TAG_PATTERN: re.Pattern = re.compile(r'<[^>]*>')
+# --- Data Structures ---
 
-def _parse_srt_blocks(content_str: str) -> List[str]:
-    """Extracts text blocks from SRT content, removing tags."""
-    blocks_list: List[str] = []
-    for block_str in content_str.split('\n\n'):
-        arrow_idx_int: int = block_str.find('-->')
-        if arrow_idx_int != -1:
-            eol_idx_int: int = block_str.find('\n', arrow_idx_int)
-            if eol_idx_int != -1:
-                text_block_str: str = block_str[eol_idx_int + 1:].strip()
-                text_block_str = HTML_TAG_PATTERN.sub('', text_block_str)
-                if text_block_str:
-                    blocks_list.append(text_block_str)
-    return blocks_list
+@dataclass(slots=True)
+class Rule:
+    """Terminology replacement rule."""
 
-def _handle_simple_repetition(prev_text_str: str, curr_text_str: str) -> Optional[str]:
-    """Retorna a nova parte do texto se for uma repetição simples, caso contrário None."""
-    if curr_text_str.startswith(prev_text_str):
-        return curr_text_str[len(prev_text_str):].strip()
+    original: str
+    replacement: str
+    is_regex: bool = False
+    compiled_pattern: Optional[re.Pattern[str]] = None
+
+    def __getitem__(self, key: str) -> Any:
+        """Allow dictionary-like subscripting for backward compatibility."""
+        if hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __contains__(self, key: str) -> bool:
+        """Check if attribute exists and is not None."""
+        return hasattr(self, key) and getattr(self, key) is not None
+
+
+@dataclass(slots=True)
+class VideoMetadata:
+    """Metadata extracted from video transcript filenames."""
+
+    title: str
+    event_date: str = "N/A"
+    video_id: str = "N/A"
+
+    def __getitem__(self, key: str) -> str:
+        """Allow dictionary-like subscripting for backward compatibility."""
+        if hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def to_dict(self) -> dict[str, str]:
+        """Convert metadata instance to a dictionary."""
+        return {
+            "title": self.title,
+            "event_date": self.event_date,
+            "video_id": self.video_id,
+        }
+
+
+# --- SRT Parsing & Text Normalization ---
+
+def _parse_srt_blocks(content: str) -> list[str]:
+    """Extracts clean text blocks from SRT subtitle content, removing HTML tags."""
+    blocks: list[str] = []
+    for block in content.split("\n\n"):
+        arrow_idx = block.find("-->")
+        if arrow_idx != -1:
+            eol_idx = block.find("\n", arrow_idx)
+            if eol_idx != -1:
+                text_block = block[eol_idx + 1:].strip()
+                text_block = HTML_TAG_PATTERN.sub("", text_block)
+                if text_block:
+                    blocks.append(text_block)
+    return blocks
+
+
+def _handle_simple_repetition(prev_text: str, curr_text: str) -> str | None:
+    """Returns the new part of the text if it is a simple repetition; otherwise None."""
+    if curr_text.startswith(prev_text):
+        return curr_text[len(prev_text):].strip()
     return None
 
-def _handle_partial_overlap(prev_text_str: str, curr_text_str: str) -> List[str]:
-    """Identifica sobreposições parciais linha a linha e retorna as linhas únicas."""
-    prev_lines_list: List[str] = [line.strip() for line in prev_text_str.split('\n') if line.strip()]
-    curr_lines_list: List[str] = [line.strip() for line in curr_text_str.split('\n') if line.strip()]
-    start_idx_int: int = 0
 
-    if prev_lines_list and curr_lines_list:
-        if curr_lines_list[0] == prev_lines_list[-1]:
-            start_idx_int = 1
-        elif len(prev_lines_list) < len(curr_lines_list) and curr_lines_list[:len(prev_lines_list)] == prev_lines_list:
-            start_idx_int = len(prev_lines_list)
+def _handle_partial_overlap(prev_text: str, curr_text: str) -> list[str]:
+    """Identifies partial line-by-line overlaps and returns unique lines."""
+    prev_lines = [line.strip() for line in prev_text.split("\n") if line.strip()]
+    curr_lines = [line.strip() for line in curr_text.split("\n") if line.strip()]
+    start_idx = 0
 
-    return curr_lines_list[start_idx_int:]
+    if prev_lines and curr_lines:
+        if curr_lines[0] == prev_lines[-1]:
+            start_idx = 1
+        elif len(prev_lines) < len(curr_lines) and curr_lines[:len(prev_lines)] == prev_lines:
+            start_idx = len(prev_lines)
 
-def _deduplicate_srt_lines(blocks_list: List[str]) -> List[str]:
-    """Lógica modular para remover repetições em legendas do tipo 'rollup'."""
-    if not blocks_list:
+    return curr_lines[start_idx:]
+
+
+def _deduplicate_srt_lines(blocks: list[str]) -> list[str]:
+    """Removes duplicate lines and repetitions in rollup-style subtitles."""
+    if not blocks:
         return []
 
-    cleaned_lines_list: List[str] = [blocks_list[0]]
-    for i_int in range(1, len(blocks_list)):
-        prev_text_str: str = blocks_list[i_int - 1]
-        curr_text_str: str = blocks_list[i_int]
+    cleaned_lines: list[str] = [blocks[0]]
+    for i in range(1, len(blocks)):
+        prev_text = blocks[i - 1]
+        curr_text = blocks[i]
 
-        new_part_str: Optional[str] = _handle_simple_repetition(prev_text_str, curr_text_str)
-        if new_part_str is not None:
-            if new_part_str:
-                cleaned_lines_list.append(new_part_str)
+        new_part = _handle_simple_repetition(prev_text, curr_text)
+        if new_part is not None:
+            if new_part:
+                cleaned_lines.append(new_part)
             continue
 
-        unique_lines_list: List[str] = _handle_partial_overlap(prev_text_str, curr_text_str)
-        cleaned_lines_list.extend(unique_lines_list)
+        unique_lines = _handle_partial_overlap(prev_text, curr_text)
+        cleaned_lines.extend(unique_lines)
 
-    return cleaned_lines_list
+    return cleaned_lines
 
-def clean_srt_content(content_str: str) -> str:
-    """Limpa arquivos .srt removendo tempos e deduplicando conteúdo rollup."""
-    content_str = content_str.replace('\r\n', '\n')
-    blocks_list: List[str] = _parse_srt_blocks(content_str)
-    cleaned_lines_list: List[str] = _deduplicate_srt_lines(blocks_list)
-    return ' '.join(cleaned_lines_list)
 
-def _parse_rule_line(line_str: str) -> Optional[Dict[str, Any]]:
-    """Analisa uma única linha do arquivo de regras."""
-    line_str = line_str.strip()
-    if not line_str or line_str.startswith('#'):
+def clean_srt_content(content: str) -> str:
+    """Cleans SRT content by removing timestamps and deduplicating rollup text."""
+    normalized_content = content.replace("\r\n", "\n")
+    blocks = _parse_srt_blocks(normalized_content)
+    cleaned_lines = _deduplicate_srt_lines(blocks)
+    return " ".join(cleaned_lines)
+
+
+def _parse_vtt_blocks(content: str) -> list[str]:
+    """Extracts clean text blocks from WebVTT (.vtt) content."""
+    blocks: list[str] = []
+    for block in re.split(r"\n{2,}", content):
+        lines = [line for line in block.split("\n") if line.strip()]
+        if not lines:
+            continue
+        if VTT_HEADER_BLOCK_PATTERN.match(lines[0].strip()):
+            continue
+
+        arrow_idx = block.find("-->")
+        if arrow_idx == -1:
+            continue
+        eol_idx = block.find("\n", arrow_idx)
+        if eol_idx == -1:
+            continue
+
+        raw_text = block[eol_idx + 1:].strip()
+        raw_text = HTML_TAG_PATTERN.sub("", raw_text)
+        raw_text = html.unescape(raw_text).replace("\xa0", " ")
+        cleaned_block_lines = [
+            re.sub(r"[ \t]+", " ", line).strip()
+            for line in raw_text.split("\n")
+            if line.strip()
+        ]
+        if cleaned_block_lines:
+            blocks.append("\n".join(cleaned_block_lines))
+    return blocks
+
+
+def clean_vtt_content(content: str) -> str:
+    """Cleans WebVTT (.vtt) content by removing headers, timestamps, tags, and rollup duplicates."""
+    normalized_content = content.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    blocks = _parse_vtt_blocks(normalized_content)
+    cleaned_lines = _deduplicate_srt_lines(blocks)
+    return re.sub(r"\s+", " ", " ".join(cleaned_lines)).strip()
+
+
+# --- Terminology & Rules ---
+
+def _parse_rule_line(line: str) -> Rule | None:
+    """Parses a single line from the rules file into a Rule instance."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
         return None
 
-    is_regex_bool: bool = line_str.startswith('REGEX:')
-    if is_regex_bool:
-        line_str = line_str[6:].strip()
+    is_regex = stripped.startswith("REGEX:")
+    if is_regex:
+        stripped = stripped[6:].strip()
 
-    if '->' in line_str:
-        parts_list: List[str] = line_str.split('->', 1)
-        rule_dict = {
-            "original": parts_list[0].strip(),
-            "replacement": parts_list[1].strip(),
-            "is_regex": is_regex_bool
-        }
-        if is_regex_bool:
-            try:
-                rule_dict["compiled_pattern"] = re.compile(rule_dict["original"])
-            except Exception as error_obj:
-                logger.error(f"Erro ao compilar regex '{rule_dict['original']}': {error_obj}")
-                return None
-        return rule_dict
-    return None
+    if "->" not in stripped:
+        return None
 
-def load_rules(rules_path_str: str = "rules.txt") -> List[Dict[str, Any]]:
-    """Carrega regras de terminologia de forma modular."""
-    absolute_path_str: str = os.path.join(SCRIPT_DIR_PATH, rules_path_str)
-    rules_list: List[Dict[str, Any]] = []
+    parts = stripped.split("->", 1)
+    original = parts[0].strip()
+    replacement = parts[1].strip()
 
-    if not os.path.exists(absolute_path_str):
-        logger.warning(f"Rules file not found: {absolute_path_str}")
-        return rules_list
+    compiled_pattern: Optional[re.Pattern[str]] = None
+    if is_regex:
+        try:
+            compiled_pattern = re.compile(original)
+        except re.error as e:
+            logger.error(f"Failed to compile regex rule '{original}': {e}")
+            return None
 
-    try:
-        with open(absolute_path_str, 'r', encoding='utf-8') as f_obj:
-            for line_str in f_obj:
-                rule_dict = _parse_rule_line(line_str)
-                if rule_dict:
-                    rules_list.append(rule_dict)
-        return rules_list
-    except Exception as error_obj:
-        logger.error(f"Error loading rules: {error_obj}")
+    return Rule(
+        original=original,
+        replacement=replacement,
+        is_regex=is_regex,
+        compiled_pattern=compiled_pattern,
+    )
+
+
+def load_rules(rules_path: str | Path = "rules.txt") -> list[Rule]:
+    """Loads terminology replacement rules from a configuration file."""
+    path = Path(rules_path)
+    if not path.is_absolute():
+        path = SCRIPT_DIR / path
+
+    if not path.exists():
+        logger.warning(f"Rules file not found: {path}")
         return []
 
-def enforce_terminology(text_str: str, rules_list: List[Dict[str, Any]]) -> str:
-    """Aplica substituições de termos baseadas nas regras."""
-    for rule_dict in rules_list:
-        if rule_dict["is_regex"]:
-            if "compiled_pattern" in rule_dict:
-                try:
-                    text_str = rule_dict["compiled_pattern"].sub(rule_dict["replacement"], text_str)
-                except Exception as error_obj:
-                    logger.error(f"Erro em Regex '{rule_dict['original']}': {error_obj}")
-        else:
-            text_str = text_str.replace(rule_dict["original"], rule_dict["replacement"])
-    return text_str
+    rules: list[Rule] = []
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            for line in file:
+                rule = _parse_rule_line(line)
+                if rule is not None:
+                    rules.append(rule)
+        return rules
+    except OSError as e:
+        logger.error(f"Error loading rules from {path}: {e}")
+        return []
 
-def _extract_event_date(clean_name_str: str) -> str:
-    """Extrai e formata a data do evento."""
-    date_match_obj: Optional[re.Match] = re.search(
-        r'(Jan|Fev|Mar|Abr|Mai|Jun|Jul|Ago|Set|Out|Nov|Dez)\s+(\d{4})',
-        clean_name_str,
-        re.I
-    )
-    if not date_match_obj:
+
+def enforce_terminology(text: str, rules: Sequence[Rule | dict[str, Any]]) -> str:
+    """Applies terminology replacements to the input text based on defined rules."""
+    result = text
+    for rule in rules:
+        is_regex = rule.is_regex if isinstance(rule, Rule) else rule.get("is_regex", False)
+        if is_regex:
+            pattern = rule.compiled_pattern if isinstance(rule, Rule) else rule.get("compiled_pattern")
+            if pattern is not None:
+                try:
+                    replacement = rule.replacement if isinstance(rule, Rule) else rule["replacement"]
+                    result = pattern.sub(replacement, result)
+                except re.error as e:
+                    orig = rule.original if isinstance(rule, Rule) else rule.get("original", "")
+                    logger.error(f"Error applying regex rule '{orig}': {e}")
+        else:
+            orig = rule.original if isinstance(rule, Rule) else rule["original"]
+            replacement = rule.replacement if isinstance(rule, Rule) else rule["replacement"]
+            result = result.replace(orig, replacement)
+    return result
+
+
+# --- Metadata Extraction ---
+
+def _extract_event_date(clean_name: str) -> str:
+    """Extracts and formats event date from a cleaned filename."""
+    match = MONTH_YEAR_PATTERN.search(clean_name)
+    if not match:
         return "N/A"
 
-    month_abbr_str: str = date_match_obj.group(1).capitalize()[:3]
-    year_str: str = date_match_obj.group(2)
-    full_month_str: str = MONTHS_PT_DICT.get(month_abbr_str, month_abbr_str)
-    return f"{full_month_str} de {year_str}"
+    month_abbr = match.group(1).capitalize()[:3]
+    year = match.group(2)
+    full_month = MONTHS_PT.get(month_abbr, month_abbr)
+    return f"{full_month} de {year}"
 
-def _extract_video_id(clean_name_str: str) -> str:
-    """Extrai o ID do vídeo do YouTube."""
-    video_id_match_obj: Optional[re.Match] = re.search(
-        r'(?:\[|[-_])([a-zA-Z0-9_-]{11})(?:\])?$',
-        clean_name_str
-    )
-    return video_id_match_obj.group(1) if video_id_match_obj else "N/A"
 
-def extract_metadata_from_filename(filename_str: str) -> Dict[str, str]:
-    """Extrai título, data e ID do vídeo de forma modular."""
-    clean_name_str: str = (
-        filename_str.replace(" Transcrição.txt", "")
-        .replace(".txt", "")
-        .replace(" Transcrição.srt", "")
-        .replace(".srt", "")
-        .strip()
-    )
-    event_date_str: str = _extract_event_date(clean_name_str)
-    video_id_str: str = _extract_video_id(clean_name_str)
-    title_str: str = clean_name_str
-    
-    if "MasterMind" in clean_name_str and event_date_str != "N/A":
-        title_str = f"MasterMind {event_date_str.replace(' de ', ' ')}"
-            
-    return {"title": title_str, "event_date": event_date_str, "video_id": video_id_str}
+def _extract_video_id(clean_name: str) -> str:
+    """Extracts 11-character YouTube video ID from a cleaned filename."""
+    match = YOUTUBE_ID_PATTERN.search(clean_name)
+    return match.group(1) if match else "N/A"
+
+
+def extract_metadata_from_filename(filename: str) -> VideoMetadata:
+    """Extracts title, event date, and video ID from a filename."""
+    clean_name = FILENAME_CLEAN_SUFFIX_PATTERN.sub("", filename).strip()
+    event_date = _extract_event_date(clean_name)
+    video_id = _extract_video_id(clean_name)
+    title = clean_name
+
+    if "MasterMind" in clean_name and event_date != "N/A":
+        title = f"MasterMind {event_date.replace(' de ', ' ')}"
+
+    return VideoMetadata(title=title, event_date=event_date, video_id=video_id)
+
 
 # --- Heuristic Engine ---
 
 class HeuristicProcessor:
-    """
-    O 'Cérebro' do script. Usa Processamento de Linguagem Natural (NLP) local
-    para analisar o texto sem precisar de APIs externas pagas.
-    """
-    
-    def __init__(self):
-        # Carregamos o modelo de Português do spaCy (NER e Sentenças)
-        logger.info("Loading spaCy model...")
-        self.nlp_obj = spacy.load("pt_core_news_sm", disable=["tagger", "morphologizer", "lemmatizer", "attribute_ruler", "parser"])
-        self.nlp_obj.add_pipe("sentencizer")
-        # Configuramos o extrator de palavras-chave YAKE
-        self.kw_extractor_obj = yake.KeywordExtractor(lan="pt", n=3, dedupLim=0.9, top=10)
-        self.sec_kw_extractor_obj = yake.KeywordExtractor(lan="pt", n=2, top=3)
-        # O TextTiling ajuda a dividir o texto em seções baseadas em mudança de tópico
-        self.tt_tokenizer_obj = TextTilingTokenizer()
+    """Local NLP heuristic processor for generating structured RAG documents."""
 
-    def clean_filler_words(self, text_str: str) -> str:
-        """Removes common Portuguese filler words via regex."""
-        fillers_list: List[str] = [
-            r'\bne\b', r'\bentão\b', r'\btipo\b', r'\bsabe\b', r'\bpra\b', r'\btá\b', r'\bgente\b'
-        ]
-        pattern_obj: re.Pattern = re.compile('|'.join(fillers_list), re.IGNORECASE)
-        return pattern_obj.sub('', text_str).replace('  ', ' ').strip()
+    def __init__(self, model_name: str = "pt_core_news_sm") -> None:
+        """Initializes spaCy model, YAKE keyword extractors, and TextTiling tokenizer."""
+        logger.info(f"Loading spaCy model: {model_name}...")
+        self.nlp = spacy.load(
+            model_name,
+            disable=["tagger", "morphologizer", "lemmatizer", "attribute_ruler", "parser"],
+        )
+        self.nlp.add_pipe("sentencizer")
+        self.kw_extractor = yake.KeywordExtractor(lan="pt", n=3, dedupLim=0.9, top=10)
+        self.sec_kw_extractor = yake.KeywordExtractor(lan="pt", n=2, top=3)
+        self.tt_tokenizer = TextTilingTokenizer()
 
-    def _extract_keywords(self, text_str: str) -> List[str]:
+    def clean_filler_words(self, text: str) -> str:
+        """Removes common Portuguese spoken filler words via regex."""
+        cleaned = FILLER_WORDS_PATTERN.sub("", text)
+        return re.sub(r" {2,}", " ", cleaned).strip()
+
+    def _extract_keywords(self, text: str) -> list[str]:
         """Extracts top keywords using YAKE."""
-        return [kw[0] for kw in self.kw_extractor_obj.extract_keywords(text_str)]
+        return [kw[0] for kw in self.kw_extractor.extract_keywords(text)]
 
-    def _extract_entities(self, doc_obj: Any) -> List[str]:
-        """Extracts top entities (ORG, PER, LOC)."""
-        entities_list: List[str] = [
-            ent.text for ent in doc_obj.ents if ent.label_ in ["ORG", "PER", "LOC"]
+    def _extract_entities(self, doc: spacy.tokens.Doc) -> list[str]:
+        """Extracts top unique entities (ORG, PER, LOC) preserving appearance order."""
+        entities = [
+            ent.text for ent in doc.ents if ent.label_ in {"ORG", "PER", "LOC"}
         ]
-        return list(dict.fromkeys(entities_list))[:5]
+        return list(dict.fromkeys(entities))[:5]
 
-    def _segment_content(self, doc_obj: Any) -> List[str]:
-        """Segments text using TextTiling with a sentence-to-paragraph fallback."""
-        sentences_list: List[str] = [sent.text.strip() for sent in doc_obj.sents]
-        paragraphs_list: List[str] = [
-            " ".join(sentences_list[i:i+5]) for i in range(0, len(sentences_list), 5)
+    def _segment_content(self, doc: spacy.tokens.Doc) -> list[str]:
+        """Segments text into sections using TextTiling with paragraph fallback."""
+        sentences = [sent.text.strip() for sent in doc.sents if sent.text.strip()]
+        if not sentences:
+            return []
+
+        paragraphs = [
+            " ".join(sentences[i:i + 5]) for i in range(0, len(sentences), 5)
         ]
-        segmented_text_str: str = "\n\n".join(paragraphs_list)
-        
+        segmented_text = "\n\n".join(paragraphs)
+
         try:
-            return self.tt_tokenizer_obj.tokenize(segmented_text_str)
+            return self.tt_tokenizer.tokenize(segmented_text)
         except Exception:
-            return [segmented_text_str]
+            return [segmented_text]
 
-    def _generate_markdown_header(self, meta_dict: Dict[str, str], entities_list: List[str], keywords_list: List[str]) -> str:
-        """Gera o cabeçalho e metadados do documento Markdown."""
-        now_obj: datetime = datetime.now()
-        current_date_str: str = f"{now_obj.day} de {MONTHS_PT_DICT[str(now_obj.month)]} de {now_obj.year}"
+    def _generate_markdown_header(
+        self,
+        meta: VideoMetadata | dict[str, str],
+        entities: list[str],
+        keywords: list[str],
+    ) -> str:
+        """Generates document header and metadata section."""
+        now = datetime.now()
+        current_date = f"{now.day} de {MONTHS_PT.get(str(now.month), str(now.month))} de {now.year}"
+        main_topic = ", ".join(entities) if entities else "Conteúdo Geral"
+        key_terms = ", ".join(keywords) if keywords else "N/A"
 
-        header_str: str = f"# Fonte RAG: {meta_dict['title']}\n\n"
-        header_str += "## Metadados do Documento\n"
-        header_str += f"- **ID:** {meta_dict['video_id']}\n"
-        header_str += f"- **Data da Transcrição:** {current_date_str}\n"
-        header_str += f"- **Data do Evento:** {meta_dict['event_date']}\n"
-        header_str += f"- **Assunto Principal:** {', '.join(entities_list) if entities_list else 'Conteúdo Geral'}\n"
-        header_str += "- **Público-Alvo:** Líderes, Ekklezia, Mesa do Conselho.\n"
-        header_str += f"- **Terminologia Chave:** {', '.join(keywords_list)}\n\n"
-        return header_str
+        return (
+            f"# Fonte RAG: {meta['title']}\n\n"
+            "## Metadados do Documento\n"
+            f"- **ID:** {meta['video_id']}\n"
+            f"- **Data da Transcrição:** {current_date}\n"
+            f"- **Data do Evento:** {meta['event_date']}\n"
+            f"- **Assunto Principal:** {main_topic}\n"
+            "- **Público-Alvo:** Líderes, Ekklezia, Mesa do Conselho.\n"
+            f"- **Terminologia Chave:** {key_terms}\n\n"
+        )
 
-    def _format_section(self, i_int: int, section_str: str) -> str:
-        """Formata uma única seção com tags e título heurístico."""
-        sec_keywords_list: List[str] = [kw[0] for kw in self.sec_kw_extractor_obj.extract_keywords(section_str)]
-        sec_title_str: str = f"Seção {i_int}: " + (sec_keywords_list[0].capitalize() if sec_keywords_list else "Desenvolvimento")
-        
-        output_str: str = f"### {sec_title_str}\n"
-        output_str += f"**Tags:** {' '.join(['#'+kw.replace(' ', '') for kw in sec_keywords_list])}\n\n"
-        output_str += f"{section_str.strip()}\n\n"
-        return output_str
+    def _format_section(self, section_idx: int, section_text: str) -> str:
+        """Formats a single thematic section with tags and title."""
+        sec_keywords = [
+            kw[0] for kw in self.sec_kw_extractor.extract_keywords(section_text)
+        ]
+        title_topic = sec_keywords[0].capitalize() if sec_keywords else "Desenvolvimento"
+        tags = " ".join(f"#{kw.replace(' ', '')}" for kw in sec_keywords)
 
-    def _generate_markdown_output(self, meta_dict: Dict[str, str], entities_list: List[str], keywords_list: List[str], sections_list: List[str]) -> str:
-        """Monta o documento Markdown final unificando cabeçalho e seções."""
-        output_str: str = self._generate_markdown_header(meta_dict, entities_list, keywords_list)
-        output_str += "## Seções Temáticas\n"
-        for i_int, section_str in enumerate(sections_list, 1):
-            output_str += self._format_section(i_int, section_str)
-        return output_str
+        return (
+            f"### Seção {section_idx}: {title_topic}\n"
+            f"**Tags:** {tags}\n\n"
+            f"{section_text.strip()}\n\n"
+        )
 
-    def process(self, text_str: str, meta_dict: Dict[str, str]) -> str:
-        """
-        Executa o pipeline completo:
-        1. Limpa palavras irrelevantes (vícios de linguagem).
-        2. Analisa o texto com spaCy.
-        3. Extrai palavras-chave e entidades (pessoas, lugares, organizações).
-        4. Divide o texto em blocos lógicos.
-        5. Monta o documento Markdown final.
-        """
-        text_str = self.clean_filler_words(text_str)
-        doc_obj: Any = self.nlp_obj(text_str)
-        
-        keywords_list: List[str] = self._extract_keywords(text_str)
-        entities_list: List[str] = self._extract_entities(doc_obj)
-        sections_list: List[str] = self._segment_content(doc_obj)
+    def _generate_markdown_output(
+        self,
+        meta: VideoMetadata | dict[str, str],
+        entities: list[str],
+        keywords: list[str],
+        sections: list[str],
+    ) -> str:
+        """Combines header and thematic sections into final markdown."""
+        output = [self._generate_markdown_header(meta, entities, keywords), "## Seções Temáticas\n"]
+        for idx, section in enumerate(sections, 1):
+            output.append(self._format_section(idx, section))
+        return "".join(output)
 
-        return self._generate_markdown_output(meta_dict, entities_list, keywords_list, sections_list)
+    def process(self, text: str, meta: VideoMetadata | dict[str, str]) -> str:
+        """Executes full NLP pipeline: cleaning, extraction, segmentation, and formatting."""
+        cleaned_text = self.clean_filler_words(text)
+        doc = self.nlp(cleaned_text)
 
-def get_files_to_process(input_dir_path: str, specific_files_list: Optional[List[str]] = None) -> List[str]:
-    """Filters files in the directory based on extension and exclusion list."""
-    all_files_list: List[str] = [
-        f for f in os.listdir(input_dir_path)
-        if (f.endswith('.txt') or f.endswith('.srt'))
-        and "_rag" not in f
-        and f not in EXCLUDED_FILES_SET
-        and not f.startswith(".")
-    ]
-    
-    if specific_files_list:
-        return [f for f in all_files_list if any(p in f for p in specific_files_list)]
-    return all_files_list
+        keywords = self._extract_keywords(cleaned_text)
+        entities = self._extract_entities(doc)
+        sections = self._segment_content(doc)
 
-def _read_file_content(file_path_str: str) -> str:
-    """Lê e realiza limpeza inicial do conteúdo do arquivo."""
-    filename_str: str = os.path.basename(file_path_str)
-    with open(file_path_str, 'r', encoding='utf-8') as f_obj:
-        content_str: str = f_obj.read()
+        return self._generate_markdown_output(meta, entities, keywords, sections)
 
-    if filename_str.lower().endswith('.srt'):
-        content_str = clean_srt_content(content_str)
-    return content_str
 
-def _save_rag_result(output_path_str: str, final_text_str: str, original_content_str: str) -> None:
-    """Salva o resultado final e a transcrição original."""
-    with open(output_path_str, 'w', encoding='utf-8') as f_obj:
-        f_obj.write(final_text_str)
-        f_obj.write("\n\n---\n\n## Transcrição Completa Original\n\n")
-        f_obj.write(original_content_str)
+# --- File Operations & Orchestration ---
+
+def format_duration(seconds: float) -> str:
+    """Formats seconds into a human-readable duration string."""
+    if seconds < 60:
+        return f"{seconds:.2f}s"
+    minutes = int(seconds // 60)
+    remaining_seconds = int(seconds % 60)
+    if minutes < 60:
+        return f"{minutes}m {remaining_seconds}s"
+    hours = int(minutes // 60)
+    remaining_minutes = int(minutes % 60)
+    return f"{hours}h {remaining_minutes}m {remaining_seconds}s"
+
+
+def get_files_to_process(
+    input_dir: str | Path,
+    specific_files: Optional[Sequence[str]] = None,
+    recursive: bool = False,
+) -> list[Path]:
+    """Filters files in directory based on extension and exclusion set."""
+    return resolve_input_files(
+        base_dir=input_dir,
+        legacy_files=specific_files,
+        recursive=recursive,
+    )
+
+
+def _read_file_content(file_path: Path) -> str:
+    """Reads file content and applies initial cleaning for SRT or VTT files."""
+    content = file_path.read_text(encoding="utf-8-sig")
+    suffix = file_path.suffix.lower()
+    if suffix == ".srt":
+        content = clean_srt_content(content)
+    elif suffix == ".vtt":
+        content = clean_vtt_content(content)
+    return content
+
+
+def _save_rag_result(output_path: Path, final_text: str, original_content: str) -> None:
+    """Saves final RAG markdown and appends original transcription."""
+    output_content = f"{final_text}\n\n---\n\n## Transcrição Completa Original\n\n{original_content}"
+    output_path.write_text(output_content, encoding="utf-8")
+
 
 def process_single_file(
-    filename_str: str,
-    input_dir_path: str,
-    output_dir_path: str,
-    rules_list: List[Dict[str, Any]],
-    processor_obj: HeuristicProcessor
-) -> None:
-    """Processa um único arquivo de transcrição e salva a versão RAG."""
+    file_path: Path,
+    output_dir: Path,
+    rules: Sequence[Rule],
+    processor: HeuristicProcessor,
+) -> Path | None:
+    """Processes a single transcript file and saves its RAG version."""
     try:
-        file_path_str: str = os.path.join(input_dir_path, filename_str)
-        name_str, _ = os.path.splitext(filename_str)
-        output_path_str: str = os.path.join(output_dir_path, f"{name_str}_rag.txt")
+        output_path = output_dir / f"{file_path.stem}_rag.txt"
+        logger.info(f"Processing: {file_path.name}")
 
-        logger.info(f"Processing: {filename_str}")
-        
-        content_str: str = _read_file_content(file_path_str)
-        meta_dict: Dict[str, str] = extract_metadata_from_filename(filename_str)
-        
-        processed_text_str: str = processor_obj.process(content_str, meta_dict)
-        final_text_str: str = enforce_terminology(processed_text_str, rules_list)
-        
-        _save_rag_result(output_path_str, final_text_str, content_str)
-        logger.info(f"Saved: {output_path_str}")
-    except Exception as error_obj:
-        logger.error(f"Error processing {filename_str}: {error_obj}")
+        content = _read_file_content(file_path)
+        clean_content = sanitize_transcript_text(content)
+        metadata = extract_metadata_from_filename(file_path.name)
 
-def _parse_arguments() -> argparse.Namespace:
-    """Configura e analisa argumentos de linha de comando."""
-    parser_obj: argparse.ArgumentParser = argparse.ArgumentParser()
-    parser_obj.add_argument("--dir", default=".", help="Input directory")
-    parser_obj.add_argument("--output", help="Output directory")
-    parser_obj.add_argument("--rules", default="rules.txt", help="Rules file")
-    parser_obj.add_argument("--files", nargs='+', help="Specific files to process")
-    return parser_obj.parse_args()
+        processed_text = processor.process(clean_content, metadata)
+        final_text = enforce_terminology(processed_text, rules)
 
-def main() -> None:
-    """Ponto de entrada coordenador do script heurístico local."""
-    args_obj: argparse.Namespace = _parse_arguments()
+        _save_rag_result(output_path, final_text, content)
+        logger.info(f"Saved: {output_path}")
+        return output_path
+    except Exception as e:
+        logger.error(f"Error processing {file_path.name}: {e}", exc_info=True)
+        return None
 
-    input_dir_path: str = args_obj.dir
-    output_dir_path: str = args_obj.output if args_obj.output else input_dir_path
-    os.makedirs(output_dir_path, exist_ok=True)
 
-    rules_list: List[Dict[str, Any]] = load_rules(args_obj.rules)
-    processor_obj: HeuristicProcessor = HeuristicProcessor()
-    
-    files_to_process_list: List[str] = get_files_to_process(input_dir_path, args_obj.files)
-    if not files_to_process_list:
+def _parse_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    """Configures and parses CLI arguments."""
+    parser = argparse.ArgumentParser(
+        description="Processador local heurístico de transcrições para RAG (spaCy + YAKE).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Exemplos de uso:\n"
+            "  python rag_processor_local.py                         # Pasta atual\n"
+            "  python rag_processor_local.py *.vtt                   # Máscara de arquivos\n"
+            "  python rag_processor_local.py pasta*/*.vtt            # Máscara de pastas e arquivos\n"
+            "  python rag_processor_local.py ./transcricoes -r       # Pasta inteira (recursivo)\n"
+            "  python rag_processor_local.py **/*.vtt -o ./saida     # Subpastas + diretório de saída"
+        ),
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="*",
+        metavar="ENTRADA",
+        help="Arquivos, pastas ou máscaras (ex: *.vtt, pasta*/*.srt, **/*.vtt). Padrão: pasta atual.",
+    )
+    parser.add_argument("-o", "--output", help="Diretório de saída (padrão: mesma pasta de cada arquivo)")
+    parser.add_argument(
+        "-r",
+        "--recursive",
+        action="store_true",
+        help="Busca subpastas recursivamente ao informar diretórios",
+    )
+    parser.add_argument("--rules", default="rules.txt", help="Caminho para o arquivo de regras")
+    parser.add_argument("--dir", default=None, help="(Opcional) Diretório base de entrada")
+    parser.add_argument("--files", nargs="+", help="(Legado) Filtros de arquivos específicos")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Main entry point coordinating local heuristic RAG processing."""
+    args = _parse_arguments(argv)
+
+    if args.dir is not None and not Path(args.dir).exists():
+        logger.error(f"Input directory does not exist: {args.dir}")
+        return 1
+
+    files_to_process = resolve_input_files(
+        targets=args.inputs,
+        base_dir=args.dir,
+        legacy_files=args.files,
+        recursive=args.recursive,
+    )
+    if not files_to_process:
         logger.info("No files found to process.")
-        return
+        return 0
 
-    logger.info(f"Processing {len(files_to_process_list)} files heuristically...")
-    for filename_str in files_to_process_list:
-        process_single_file(filename_str, input_dir_path, output_dir_path, rules_list, processor_obj)
+    explicit_output_dir: Optional[Path] = Path(args.output) if args.output else None
+    if explicit_output_dir is not None:
+        explicit_output_dir.mkdir(parents=True, exist_ok=True)
+
+    rules = load_rules(args.rules)
+    processor = HeuristicProcessor()
+
+    logger.info(f"Processing {len(files_to_process)} files heuristically...")
+    start_time = time.perf_counter()
+
+    for file_path in files_to_process:
+        target_output_dir = explicit_output_dir if explicit_output_dir is not None else file_path.parent
+        target_output_dir.mkdir(parents=True, exist_ok=True)
+        process_single_file(file_path, target_output_dir, rules, processor)
+
+    elapsed = time.perf_counter() - start_time
+    logger.info(f"Batch completed in {format_duration(elapsed)}.")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

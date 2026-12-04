@@ -1,0 +1,23 @@
+# Fonte RAG: sample_test
+
+## Metadados do Documento
+- **ID:** N/A
+- **Data da Transcrição:** 7 de Setembro de 2026
+- **Data do Evento:** N/A
+- **Assunto Principal:** Olá, Ekklezia, Ekklezia, Jandir
+- **Público-Alvo:** Líderes, Ekklezia, Mesa do Conselho.
+- **Terminologia Chave:** encontro do MasterMind, Montanhas de influência, Olá, bem-vindos, MasterMind, encontro, Ekklezia se posiciona, vamos falar, Jandir vai explicar, posiciona na sociedade
+
+## Seções Temáticas
+### Seção 1: Olá
+**Tags:** #Olá #bem-vindos #MasterMind
+
+Olá a todos, bem-vindos a mais um encontro do MasterMind. Hoje vamos falar sobre a Ekklezia e os Sete Montes de influência. É muito importante entender como a Ekklezia se posiciona na sociedade. O Jandir vai explicar melhor os detalhes técnicos.
+
+
+
+---
+
+## Transcrição Completa Original
+
+Olá a todos, bem-vindos a mais um encontro do MasterMind. Hoje vamos falar sobre a Ecclesia e os Sete Montanhas de influência. É muito importante entender como a Eclesia se posiciona na sociedade. O Jandi vai explicar melhor os detalhes técnicos.
